@@ -522,7 +522,7 @@ static int control(Wifi* w, uint32_t command, int set, const void* input, unsign
     dbg_frames = dbg_ctl = dbg_ctl_id = dbg_ctl_cmd = dbg_events = 0;
     dbg_credit = dbg_idle = dbg_zero = dbg_int = 0;
     uint32_t start = w->bus.time_us(w->bus.context);
-    for (unsigned int i = 0; !w->control_ready && i < 100000; i++) {
+    while (!w->control_ready) {
         result = pump(w);
         if (result < 0) return fail(w, result);
         if (w->bus.time_us(w->bus.context) - start >= 2500000U) { dbg_timeout(w); return fail(w, HW_TIMEOUT); }
@@ -763,6 +763,19 @@ int wifi_poll(Wifi* w) {
     return result < 0 ? fail(w, result) : result;
 }
 
+/* Let an in-progress scan finish: wait until the firmware has sent nothing for
+ * idle_us, or give up after max_us. Called with the driver entered. */
+static void quiet(Wifi* w, uint32_t idle_us, uint32_t max_us) {
+    uint32_t start = w->bus.time_us(w->bus.context), last = start;
+    for (;;) {
+        uint32_t now = w->bus.time_us(w->bus.context);
+        if (now - last >= idle_us || now - start >= max_us) return;
+        int frame = pump(w);
+        if (frame < 0) return; /* the next command reports the error */
+        if (frame) last = now;
+    }
+}
+
 int wifi_join_start(Wifi* w, const unsigned char* ssid, unsigned int ssid_bytes,
                      const unsigned char* passphrase, unsigned int passphrase_bytes, unsigned int flags) {
     if (!ssid || !ssid_bytes || ssid_bytes > 32 || (passphrase_bytes && !passphrase) ||
@@ -778,6 +791,16 @@ int wifi_join_start(Wifi* w, const unsigned char* ssid, unsigned int ssid_bytes,
     static const unsigned char rsn[] = {0x30, 0x14, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4,
                                         1, 0, 0, 0x0f, 0xac, 2, 0, 0};
     put32(target, ssid_bytes); memcpy(target + 4, ssid, ssid_bytes);
+    quiet(w, 500000U, 10000000U);
+    /* Probe: ioctl 86 was answered at boot. If it is not answered now, the firmware
+     * stopped answering ioctls; if it is, command 22 is the problem. */
+    uart_writeText("[DBG] join probe: sending ioctl 86\n");
+    if (command_int(w, 86, 0) != HW_OK) {
+        uart_writeText("[DBG] join probe: ioctl 86 NOT answered\n");
+        w->join_result = HW_IO; w->busy = 0;
+        return HW_IO;
+    }
+    uart_writeText("[DBG] join probe: ioctl 86 answered\n");
     int need_disassoc = (w->associated || w->link || w->connected) ? 1 : 0;
     if (w->open) {
         if ((need_disassoc ? disassociate(w) : HW_OK) != HW_OK || command_int(w, 22, 0) != HW_OK ||
@@ -791,18 +814,6 @@ int wifi_join_start(Wifi* w, const unsigned char* ssid, unsigned int ssid_bytes,
             control(w, 268, 1, pmk, sizeof(pmk), NULL, 0, NULL) != HW_OK) result = HW_IO;
     }
 
-    if (w->open) {
-        /* Explicitly requested: open system authentication without encryption. */
-        if ((w->associated ? disassociate(w) : HW_OK) != HW_OK || command_int(w, 22, 0) != HW_OK ||
-            command_int(w, 134, 0) != HW_OK || var_int(w, "wpa_auth", 0) != HW_OK ||
-            var_int(w, "sup_wpa", 0) != HW_OK) result = HW_IO;
-    } else {
-        put16(pmk, passphrase_bytes); put16(pmk + 2, 1); memcpy(pmk + 4, passphrase, passphrase_bytes);
-        if ((w->associated ? disassociate(w) : HW_OK) != HW_OK ||
-            command_int(w, 22, 0) != HW_OK || command_int(w, 134, 4) != HW_OK || var_int(w, "wpa_auth", 128) != HW_OK ||
-            variable(w, "wpaie", 1, rsn, sizeof(rsn), NULL, 0, NULL) != HW_OK || var_int(w, "sup_wpa", 1) != HW_OK ||
-            control(w, 268, 1, pmk, sizeof(pmk), NULL, 0, NULL) != HW_OK) result = HW_IO;
-    }
     if (result == HW_OK) {
         /* Configuration commands may have drained events from a previous
          * association. Only events after this request can satisfy this join. */
