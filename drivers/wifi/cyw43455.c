@@ -30,6 +30,7 @@ static void erase(void* memory, size_t bytes) {
     while (bytes--) *p++ = 0;
 }
 static const char* fail_where;
+static int fw_scan_active;
 static unsigned int dbg_frames, dbg_ctl, dbg_ctl_id, dbg_ctl_cmd, dbg_events,
                     dbg_credit, dbg_idle, dbg_zero, dbg_int;
 static int fail(Wifi* w, int result) {
@@ -245,7 +246,38 @@ static int chip_probe(Wifi* w) {
     return HW_OK;
 }
 
+/* Keep-SDIO-On handshake, as Linux brcmf_sdio_kso_control(true). On SDIO core rev >= 12
+ * the chip sleeps when idle; a write made while it sleeps is lost. The first KSO write
+ * wakes it and "one write attempt may fail", so write and read back until KSO and
+ * DEVON are both set. Cheap when the chip is already awake (one register read). */
+static unsigned int dbg_kso_wakes;
+static int kso_on(Wifi* w) {
+    if (w->sd_revision < 12) return HW_OK;
+    uint8_t value = 0;
+    if (reg8(w, 1, 0x1001f, 0, &value) != HW_OK) return HW_IO;
+    if ((value & 3U) == 3U) return HW_OK;
+    uint8_t first = value;
+    for (unsigned int attempt = 0; attempt < 64; attempt++) {
+        if (set8(w, 1, 0x1001f, 1) != HW_OK) return HW_IO;
+        if (reg8(w, 1, 0x1001f, 0, &value) != HW_OK) return HW_IO;
+        if ((value & 3U) == 3U) {
+            if (dbg_kso_wakes++ < 8) {
+                uart_writeText("[DBG] chip was asleep: sleepcsr="); uart_writeHex(first);
+                uart_writeText(" attempts="); uart_writeHex(attempt + 1U);
+                uart_writeText(" t_ms="); uart_writeHex(w->bus.time_us(w->bus.context) / 1000U);
+                uart_writeText("\n");
+            }
+            return HW_OK;
+        }
+        if (w->bus.delay(w->bus.context, 50) != HW_OK) return HW_TIMEOUT;
+    }
+    uart_writeText("[DBG] chip did not wake: sleepcsr="); uart_writeHex(value); uart_writeText("\n");
+    return HW_TIMEOUT;
+}
+
 static int fifo(Wifi* w, int write, unsigned char* data, unsigned int bytes) {
+    int awake = kso_on(w);
+    if (awake != HW_OK) return awake;
     /* Function 2 exposes the frame FIFO through the ChipCommon window. */
     int result = window(w, ENUM_BASE);
     if (result != HW_OK) return result;
@@ -298,7 +330,12 @@ static uint8_t security(unsigned int capability, const unsigned char* ie, uint32
 
 /* One brcmf_escan_result carrying exactly one brcmf_bss_info record. */
 static void scan_event(Wifi* w, uint32_t status, const unsigned char* d, uint32_t bytes) {
-    if (status != 8) { w->scanning = 0; w->scanned = 1; return; }
+    if (status != 8) {
+        uart_writeText("[DBG] escan finished: status="); uart_writeHex(status);
+        uart_writeText(" t_ms="); uart_writeHex(w->bus.time_us(w->bus.context) / 1000U);
+        uart_writeText("\n");
+        w->scanning = 0; w->scanned = 1; fw_scan_active = 0; return;
+    }
     if (!w->scanning || bytes < 12 + 128) return;
     uint32_t buffer = le32(d);
     if (buffer < 12 + 128 || buffer > bytes || le16(d + 10) != 1) return;
@@ -362,6 +399,7 @@ static int reject_frame(Wifi* w, const char* why) {
 
 static int pump(Wifi* w) {
     uint32_t interrupts, mailbox;
+    if (kso_on(w) != HW_OK) return HW_IO;
     if (read32(w, w->sdregs + 0x20, &interrupts) != HW_OK) return HW_IO;
     if (w->state == 2) {
         w->boot_observed = 1;
@@ -410,6 +448,7 @@ static int pump(Wifi* w) {
 
     uart_writeText(" frame_length=");
     uart_writeHex(length);
+    uart_writeText(" t_ms="); uart_writeHex(w->bus.time_us(w->bus.context) / 1000U);
 
     uart_writeText("\n");
 
@@ -494,6 +533,12 @@ static void dbg_timeout(Wifi* w) {
     uart_writeText(" int_now="); uart_writeHex(ints);
     uart_writeText(" pending="); uart_writeHex(lo); uart_writeText(" "); uart_writeHex(hi);
     uart_writeText(" mbox="); uart_writeHex(mbox);
+    {
+        uint8_t sleepcsr = 0, clkcsr = 0;
+        (void)reg8(w, 1, 0x1001f, 0, &sleepcsr); (void)reg8(w, 1, CLOCK_CSR, 0, &clkcsr);
+        uart_writeText(" sleepcsr="); uart_writeHex(sleepcsr);
+        uart_writeText(" clkcsr="); uart_writeHex(clkcsr);
+    }
     uart_writeText("\n");
 }
 
@@ -763,13 +808,33 @@ int wifi_poll(Wifi* w) {
     return result < 0 ? fail(w, result) : result;
 }
 
+/* Diagnostic: is a plain ioctl (86, answered during boot) still answered after the
+ * boot scan, and for how long? Stops at the first miss, which also stops the driver. */
+void wifi_selftest(Wifi* w) {
+    static const uint32_t waits_ms[] = {0, 3000, 10000, 30000};
+    for (unsigned int i = 0; i < sizeof(waits_ms) / sizeof(waits_ms[0]); i++) {
+        uint32_t start = w->bus.time_us(w->bus.context);
+        while (w->bus.time_us(w->bus.context) - start < waits_ms[i] * 1000U)
+            if (wifi_poll(w) < 0) return;
+        uart_writeText("[DBG] selftest +"); uart_writeHex(waits_ms[i]);
+        uart_writeText(" ms: scan_active="); uart_writeHex((uint32_t)fw_scan_active);
+        uart_writeText(" t_ms="); uart_writeHex(w->bus.time_us(w->bus.context) / 1000U);
+        uart_writeText(": ");
+        if (enter(w) != HW_OK) { uart_writeText("driver not ready\n"); return; }
+        int result = command_int(w, 86, 0);
+        w->busy = 0;
+        if (result != HW_OK) { uart_writeText("ioctl 86 NOT answered\n"); return; }
+        uart_writeText("ioctl 86 answered\n");
+    }
+}
+
 /* Let an in-progress scan finish: wait until the firmware has sent nothing for
  * idle_us, or give up after max_us. Called with the driver entered. */
 static void quiet(Wifi* w, uint32_t idle_us, uint32_t max_us) {
     uint32_t start = w->bus.time_us(w->bus.context), last = start;
     for (;;) {
         uint32_t now = w->bus.time_us(w->bus.context);
-        if (now - last >= idle_us || now - start >= max_us) return;
+        if ((now - last >= idle_us && !fw_scan_active) || now - start >= max_us) return;
         int frame = pump(w);
         if (frame < 0) return; /* the next command reports the error */
         if (frame) last = now;
@@ -791,7 +856,10 @@ int wifi_join_start(Wifi* w, const unsigned char* ssid, unsigned int ssid_bytes,
     static const unsigned char rsn[] = {0x30, 0x14, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4,
                                         1, 0, 0, 0x0f, 0xac, 2, 0, 0};
     put32(target, ssid_bytes); memcpy(target + 4, ssid, ssid_bytes);
-    quiet(w, 500000U, 10000000U);
+    quiet(w, 500000U, 30000000U);
+    uart_writeText("[DBG] join: firmware scan active="); uart_writeHex((uint32_t)fw_scan_active);
+    uart_writeText(" t_ms="); uart_writeHex(w->bus.time_us(w->bus.context) / 1000U);
+    uart_writeText("\n");
     /* Probe: ioctl 86 was answered at boot. If it is not answered now, the firmware
      * stopped answering ioctls; if it is, command 22 is the problem. */
     uart_writeText("[DBG] join probe: sending ioctl 86\n");
@@ -903,6 +971,9 @@ int wifi_scan_start(Wifi* w) {
     w->bss_count = 0; w->scanned = 0; w->scanning = 1;
     w->scan_start = w->bus.time_us(w->bus.context);
     result = variable(w, "escan", 1, params, sizeof(params), NULL, 0, NULL);
+    fw_scan_active = (result == HW_OK);
+    uart_writeText("[DBG] escan requested t_ms="); uart_writeHex(w->bus.time_us(w->bus.context) / 1000U);
+    uart_writeText("\n");
     if (result != HW_OK) {
         w->scanning = 0;
         if (w->state == 1 && result > 0) result = HW_IO;

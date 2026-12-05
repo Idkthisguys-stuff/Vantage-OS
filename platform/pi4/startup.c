@@ -24,6 +24,7 @@
 static Sdio sdio;
 static Wifi wifi;
 extern const WifiFirmware* pi4_wifi_firmware(void);
+extern void wifi_selftest(Wifi* w);
 #endif
 
 #if VANTAGE_V3D || (VANTAGE_WIFI && VANTAGE_WIFI_ASSETS) || VANTAGE_ETHERNET || VANTAGE_USB || VANTAGE_BLUETOOTH
@@ -230,6 +231,7 @@ void pi4_drivers_start(void) {
             uart_writeText("[OK] CYW43455 firmware ready; use 'net join' to connect\n");
 #if VANTAGE_RADIO_DIAGNOSTICS
             radio_wifi_scan();
+            wifi_selftest(&wifi);
 #endif
         } else {
 
