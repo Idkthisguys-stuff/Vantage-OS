@@ -384,8 +384,17 @@ static void event(Wifi* w, const unsigned char* p, unsigned int bytes) {
         /* SET_SSID status 3 (BRCMF_E_STATUS_NO_NETWORKS): nothing answered. */
         if (status) { w->join_error = 1; w->connected = 0; w->join_missing = status == 3; }
         else w->associated = 1;
-    } else if (type == 69) scan_event(w, status, p + 72, length);
-    else if (type == 5 || type == 6 || type == 11 || type == 12) {
+    } else if (type == 69) {
+        uart_writeText("[DBG] ESCAN EVENT status=");
+        uart_writeHex(status);
+
+        uart_writeText(" length=");
+        uart_writeHex(length);
+
+        uart_writeText("\n");
+
+        scan_event(w, status, p + 72, length);
+    } else if (type == 5 || type == 6 || type == 11 || type == 12) {
         w->link = w->keyed = w->connected = 0; w->rx_count = w->rx_head = 0;
         if (w->joining) w->join_error = 1;
     }
@@ -407,7 +416,16 @@ static int pump(Wifi* w) {
     }
     w->host_flow = !!(interrupts & 16U);
     dbg_int |= interrupts;
-    if (interrupts && write32(w, w->sdregs + 0x20, interrupts) != HW_OK) return HW_IO;
+    {
+        static unsigned int dbg_other_reports;
+        uint32_t other = interrupts & ~0xf0U & ~0x00800000U;
+        if (other && dbg_other_reports++ < 8) {
+            uart_writeText("[DBG] device-owned interrupt bits: "); uart_writeHex(other);
+            uart_writeText(" t_ms="); uart_writeHex(w->bus.time_us(w->bus.context) / 1000U);
+            uart_writeText("\n");
+        }
+    }
+    if ((interrupts & 0xf0U) && write32(w, w->sdregs + 0x20, interrupts & 0xf0U) != HW_OK) return HW_IO;
     if (interrupts & SDIO_HOST_MAILBOX) {
         if (read32(w, w->sdregs + 0x4c, &mailbox) != HW_OK || write32(w, w->sdregs + 0x40, 2) != HW_OK) return HW_IO;
         if (w->state == 2) w->boot_mailbox = mailbox;
@@ -574,7 +592,26 @@ static int control(Wifi* w, uint32_t command, int set, const void* input, unsign
     }
     if (!w->control_ready) { dbg_timeout(w); return fail(w, HW_TIMEOUT); }
     erase(w->rx, sizeof(w->rx));
-    if (w->control_status) { erase(w->control, sizeof(w->control)); return HW_IO; }
+    
+    if (w->control_status) {
+        uart_writeText("[ERR] Firmware rejected control command=");
+        uart_writeHex(command);
+
+        uart_writeText(" control_id=");
+        uart_writeHex(w->control_id);
+
+        uart_writeText(" set=");
+        uart_writeHex((uint32_t)set);
+
+        uart_writeText(" firmware_status=");
+        uart_writeHex(w->control_status);
+
+        uart_writeText("\n");
+
+        erase(w->control, sizeof(w->control));
+        return HW_IO;
+    }
+
     if (!set && w->control_length > capacity) {
         if (command != 262 || w->control_length != payload) {
             erase(w->control, sizeof(w->control));
@@ -789,11 +826,62 @@ static void join_progress(Wifi* w) {
     if (w->bus.time_us(w->bus.context) - w->join_start >= 30000000U) join_finish(w, HW_TIMEOUT);
 }
 
-static void scan_progress(Wifi* w) {
-    if (w->scanning && w->bus.time_us(w->bus.context) - w->scan_start >= 15000000U) {
-        w->scanning = 0; w->scanned = 1;
+static int abort_scan(Wifi* w) {
+    unsigned char params[68] = {0};
+
+    memset(params + 36, 0xff, 6);
+
+    params[42] = 2;
+    params[43] = 0;
+
+    put32(params + 44, 0xffffffffU); // nprobes
+    put32(params + 48, 0xffffffffU); // active_time
+    put32(params + 52, 0xffffffffU); // passive_time
+    put32(params + 56, 0xffffffffU); // home_time
+
+    put32(params + 60, 1);
+    put16(params + 64, 0xffffU);
+
+    uart_writeText("[RADIO] Sending firmware scan abort\n");
+
+    int result = control(
+        w,
+        50,
+        1,
+        params,
+        sizeof(params),
+        NULL,
+        0,
+        NULL
+    );
+
+    erase(params, sizeof(params));
+
+    if (result != HW_OK) {
+        uart_writeText("[ERR] Firmware scan abort failed\n");
+        return result;
     }
+
+    w->scanning = 0;
+    w->scanned = 1;
+    fw_scan_active = 0;
+
+    uart_writeText("[OK] Firmware scan aborted\n");
+
+    return HW_OK;
 }
+
+
+static int scan_progress(Wifi* w) {
+    if (w->scanning &&
+        w->bus.time_us(w->bus.context) - w->scan_start >= 15000000U) {
+        uart_writeText("[WARN] Firmware scan timed out; aborting\n");
+        return abort_scan(w);
+    }
+
+    return HW_OK;
+}
+
 
 int wifi_poll(Wifi* w) {
     int result = enter(w);
@@ -801,8 +889,16 @@ int wifi_poll(Wifi* w) {
     result = pump(w);
     if (result >= 0) {
         join_progress(w);
-        scan_progress(w);
-        if (w->state != 1) result = w->error;
+
+        if (w->state == 1) {
+            int scan_result = scan_progress(w);
+
+            if (scan_result < 0)
+                result = scan_result;
+        }
+
+        if (w->state != 1)
+            result = w->error;
     }
     w->busy = 0;
     return result < 0 ? fail(w, result) : result;
@@ -860,6 +956,19 @@ int wifi_join_start(Wifi* w, const unsigned char* ssid, unsigned int ssid_bytes,
     uart_writeText("[DBG] join: firmware scan active="); uart_writeHex((uint32_t)fw_scan_active);
     uart_writeText(" t_ms="); uart_writeHex(w->bus.time_us(w->bus.context) / 1000U);
     uart_writeText("\n");
+
+    if (fw_scan_active) {
+        uart_writeText("[WARN] join blocked: firmware scan still active\n");
+
+        w->join_result = HW_BUSY;
+
+        erase(pmk, sizeof(pmk));
+        erase(target, sizeof(target));
+
+        w->busy = 0;
+        return HW_BUSY;
+    }
+
     /* Probe: ioctl 86 was answered at boot. If it is not answered now, the firmware
      * stopped answering ioctls; if it is, command 22 is the problem. */
     uart_writeText("[DBG] join probe: sending ioctl 86\n");

@@ -20,6 +20,10 @@
 #define VANTAGE_ETHERNET 0
 #endif
 
+#ifndef VANTAGE_WIFI_BOOT_SCAN
+#define VANTAGE_WIFI_BOOT_SCAN 0
+#endif
+
 #if VANTAGE_WIFI && VANTAGE_WIFI_ASSETS
 static Sdio sdio;
 static Wifi wifi;
@@ -40,6 +44,7 @@ static void report(const char* prefix, int error) {
 #endif
 
 #if VANTAGE_RADIO_DIAGNOSTICS && VANTAGE_WIFI && VANTAGE_WIFI_ASSETS
+
 static void wifi_trace(const char* stage, int result, uint32_t firmware_status) {
     uart_writeText("[RADIO] WLAN ");
     uart_writeText(stage);
@@ -47,25 +52,39 @@ static void wifi_trace(const char* stage, int result, uint32_t firmware_status) 
     uart_writeHex(firmware_status);
     report(" result (", result);
 }
+
+#endif
+
+#if VANTAGE_RADIO_DIAGNOSTICS && VANTAGE_WIFI && VANTAGE_WIFI_ASSETS && VANTAGE_WIFI_BOOT_SCAN
+
 static void radio_wifi_scan(void) {
     uart_writeText("[RADIO] WLAN scan start\n");
+
     int result = wifi_scan_start(&wifi);
+
     if (result == HW_OK) {
         uint32_t start = wifi.bus.time_us(wifi.bus.context);
+
         while (wifi_scan_status(&wifi) == HW_BUSY &&
                wifi.bus.time_us(wifi.bus.context) - start < 16000000U) {
             result = wifi_poll(&wifi);
             if (result < 0) break;
         }
+
         if (result >= 0) {
             result = wifi_scan_status(&wifi);
             if (result == HW_BUSY) result = HW_TIMEOUT;
         }
     }
+
     report("[RADIO] WLAN scan result (", result);
-    if (result == HW_OK) report("[RADIO] WLAN access points (", (int)wifi.bss_count);
+
+    if (result == HW_OK)
+        report("[RADIO] WLAN access points (", (int)wifi.bss_count);
 }
+
 #endif
+
 
 #if VANTAGE_BLUETOOTH && VANTAGE_RADIO_DIAGNOSTICS
 static void radio_bt_scan(void) {
@@ -229,9 +248,8 @@ void pi4_drivers_start(void) {
         if (wifi_result == HW_OK) {
             wifi_link = pi4_net_link(&wifi);
             uart_writeText("[OK] CYW43455 firmware ready; use 'net join' to connect\n");
-#if VANTAGE_RADIO_DIAGNOSTICS
+#if VANTAGE_RADIO_DIAGNOSTICS && VANTAGE_WIFI_BOOT_SCAN
             radio_wifi_scan();
-            wifi_selftest(&wifi);
 #endif
         } else {
 
