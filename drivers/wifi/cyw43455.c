@@ -18,9 +18,6 @@ static uint32_t le32(const unsigned char* p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 static unsigned int le16(const unsigned char* p) { return (unsigned int)p[0] | ((unsigned int)p[1] << 8); }
-static uint32_t be32(const unsigned char* p) {
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
-}
 static void put16(unsigned char* p, unsigned int value) { p[0] = (unsigned char)value; p[1] = (unsigned char)(value >> 8); }
 static void put32(unsigned char* p, uint32_t value) {
     for (unsigned int i = 0; i < 4; i++) p[i] = (unsigned char)(value >> (i * 8));
@@ -290,116 +287,6 @@ static int fifo(Wifi* w, int write, unsigned char* data, unsigned int bytes) {
     return HW_OK;
 }
 
-/* RSN/WPA information elements decide what the station can offer. */
-static uint8_t security(unsigned int capability, const unsigned char* ie, uint32_t bytes) {
-    int rsn = 0, wpa = 0, psk = 0, sae = 0, dot1x = 0, other = 0;
-    for (uint32_t offset = 0; offset + 2 <= bytes;) {
-        unsigned int id = ie[offset], length = ie[offset + 1];
-        if (length > bytes - offset - 2) return WIFI_OTHER;  /* Truncated element list. */
-        const unsigned char* body = ie + offset + 2;
-        if (id == 48 && length >= 8) {
-            rsn = 1;
-            unsigned int pairwise = le16(body + 6), position = 8 + pairwise * 4;
-            if (pairwise > 16 || position + 2 > length) { other = 1; goto next; }
-            unsigned int suites = le16(body + position);
-            position += 2;
-            if (suites > 16 || position + suites * 4 > length) { other = 1; goto next; }
-            for (unsigned int i = 0; i < suites; i++, position += 4) {
-                const unsigned char* suite = body + position;
-                if (suite[0] != 0 || suite[1] != 0x0f || suite[2] != 0xac) { other = 1; continue; }
-                if (suite[3] == 2 || suite[3] == 6) psk = 1;
-                else if (suite[3] == 8) sae = 1;
-                else if (suite[3] == 1 || suite[3] == 5) dot1x = 1;
-                else other = 1;
-            }
-        } else if (id == 221 && length >= 4 && body[0] == 0 && body[1] == 0x50 && body[2] == 0xf2 && body[3] == 1) {
-            wpa = 1;
-        }
-    next:
-        offset += 2 + length;
-    }
-    if (rsn) {
-        if (psk && sae) return WIFI_WPA2_WPA3;
-        if (psk) return WIFI_WPA2;
-        if (sae) return WIFI_WPA3;
-        return dot1x && !other ? WIFI_ENTERPRISE : WIFI_OTHER;
-    }
-    if (wpa) return WIFI_WPA;
-    return (capability & 0x10U) ? WIFI_WEP : WIFI_OPEN;
-}
-
-/* One brcmf_escan_result carrying exactly one brcmf_bss_info record. */
-static void scan_event(Wifi* w, uint32_t status, const unsigned char* d, uint32_t bytes) {
-    if (status != 8) {
-        uart_writeText("[DBG] escan finished: status="); uart_writeHex(status);
-        uart_writeText(" t_ms="); uart_writeHex(w->bus.time_us(w->bus.context) / 1000U);
-        uart_writeText("\n");
-        w->scanning = 0; w->scanned = 1; fw_scan_active = 0; return;
-    }
-    if (!w->scanning || bytes < 12 + 128) return;
-    uint32_t buffer = le32(d);
-    if (buffer < 12 + 128 || buffer > bytes || le16(d + 10) != 1) return;
-    const unsigned char* b = d + 12;
-    uint32_t length = le32(b + 4), ie_length = le32(b + 120);
-    unsigned int ie_offset = le16(b + 116), ssid_bytes = b[18];
-    if (length != buffer - 12 || length < 128 || ie_offset < 128 || ie_offset > length ||
-        ie_length > length - ie_offset || !ssid_bytes || ssid_bytes > 32) return;
-    unsigned int zero = 1;
-    for (unsigned int i = 0; i < ssid_bytes; i++) zero &= !b[19 + i];
-    if (zero) return; /* Hidden networks cannot be joined by name. */
-    WifiBss bss = {0};
-    memcpy(bss.bssid, b + 8, 6);
-    bss.ssid_bytes = (uint8_t)ssid_bytes;
-    memcpy(bss.ssid, b + 19, ssid_bytes);
-    bss.channel = b[88] ? b[88] : (uint8_t)le16(b + 72);
-    bss.rssi = (int16_t)le16(b + 78);
-    bss.security = security(le16(b + 16), b + ie_offset, ie_length);
-    unsigned int slot = w->bss_count, weakest = 0;
-    for (unsigned int i = 0; i < w->bss_count; i++) {
-        if (!memcmp(w->bss[i].bssid, bss.bssid, 6)) { slot = i; break; }
-        if (w->bss[i].rssi < w->bss[weakest].rssi) weakest = i;
-    }
-    if (slot == WIFI_SCAN_LIMIT) {
-        if (bss.rssi <= w->bss[weakest].rssi) return;
-        slot = weakest;
-    }
-    if (slot == w->bss_count) w->bss_count++;
-    w->bss[slot] = bss;
-}
-
-static void event(Wifi* w, const unsigned char* p, unsigned int bytes) {
-    /* Ethernet + Broadcom vendor header + versioned big-endian wl_event_msg. */
-    if (bytes < 72 || p[12] != 0x88 || p[13] != 0x6c || p[19] != 0 || p[20] != 0x10 || p[21] != 0x18 ||
-        p[22] != 0 || p[23] != 1 || p[24] != 0 || p[25] != 2 || p[70] || p[71]) return;
-    const unsigned char* message = p + 24;
-    uint32_t type = be32(message + 4), status = be32(message + 8), length = be32(message + 20);
-    if (length > bytes - 72) return;
-    if (type == 16) {
-        w->link = !!(message[3] & 1U);
-        if (!w->link) { w->keyed = w->connected = 0; w->rx_count = w->rx_head = 0; }
-    } else if (type == 46) {
-        if (status == 6) w->keyed = 1;
-        else if (status == 7) { w->keyed = w->connected = 0; w->join_error = 1; }
-    } else if (type == 0) {
-        /* SET_SSID status 3 (BRCMF_E_STATUS_NO_NETWORKS): nothing answered. */
-        if (status) { w->join_error = 1; w->connected = 0; w->join_missing = status == 3; }
-        else w->associated = 1;
-    } else if (type == 69) {
-        uart_writeText("[DBG] ESCAN EVENT status=");
-        uart_writeHex(status);
-
-        uart_writeText(" length=");
-        uart_writeHex(length);
-
-        uart_writeText("\n");
-
-        scan_event(w, status, p + 72, length);
-    } else if (type == 5 || type == 6 || type == 11 || type == 12) {
-        w->link = w->keyed = w->connected = 0; w->rx_count = w->rx_head = 0;
-        if (w->joining) w->join_error = 1;
-    }
-}
-
 static int reject_frame(Wifi* w, const char* why) {
     w->boot_frame_error = why;
     for (unsigned int i = 0; i < 3; i++) w->boot_frame_header[i] = le32(w->rx + 4 * i);
@@ -509,7 +396,7 @@ static int pump(Wifi* w) {
 
         int authenticated =
             w->connected && w->link && (w->keyed || w->open);
-            
+
         if (w->joining && ether_type != 0x888E)
             return HW_OK;
 
@@ -842,7 +729,6 @@ static void join_finish(Wifi* w, int result) {
     erase(w->join_ssid, sizeof(w->join_ssid));
     if (result == HW_OK) return;
     w->link = w->keyed = w->connected = 0; w->rx_count = w->rx_head = 0;
-    if (w->state == 1) (void)disassociate(w);
 }
 
 static void join_progress(Wifi* w) {
