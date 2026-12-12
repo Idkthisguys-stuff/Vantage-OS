@@ -499,19 +499,55 @@ static int pump(Wifi* w) {
             return reject_frame(w, "invalid control length");
         memcpy(w->control, p + 16, w->control_length);
         w->control_ready = 1;
-    } else if (channel == 1 || channel == 2) {
-        if (bytes < 4 || (p[0] >> 4) != 2 || (p[2] & 15U) != 0)
-            return reject_frame(w, "invalid network header");
-        unsigned int skip = 4U + (unsigned int)p[3] * 4U;
-        if (skip > bytes) return reject_frame(w, "invalid network offset");
-        p += skip; bytes -= skip;
-        if (channel == 1) { dbg_events++; event(w, p, bytes); }
-        else if (bytes >= 14 && bytes <= WIFI_FRAME_MAX && (w->joining || (w->connected && w->link && (w->keyed || w->open)))) {
-            if (w->rx_count == 4) w->dropped++;
-            else {
-                unsigned int slot = (w->rx_head + w->rx_count) % 4;
-                memcpy(w->frames[slot], p, bytes); w->frame_bytes[slot] = bytes; w->rx_count++;
-            }
+    }
+    else if (channel == 1 || channel == 2) {
+        if (bytes < 14 || bytes > WIFI_FRAME_MAX)
+            return HW_OK;
+
+        uint16_t ether_type =
+            ((uint16_t)p[12] << 8) | p[13];
+
+        int authenticated =
+            w->connected && w->link && (w->keyed || w->open);
+            
+        if (w->joining && ether_type != 0x888E)
+            return HW_OK;
+
+        if (!w->joining && !authenticated)
+            return HW_OK;
+
+        static unsigned int dbg_data_frames;
+
+        if (dbg_data_frames++ < 32) {
+            uart_writeText("[DBG] WLAN RX ethertype=");
+            uart_writeHex(ether_type);
+
+            uart_writeText(" bytes=");
+            uart_writeHex(bytes);
+
+            uart_writeText(" joining=");
+            uart_writeHex((uint32_t)w->joining);
+
+            uart_writeText(" associated=");
+            uart_writeHex((uint32_t)w->associated);
+
+            uart_writeText(" link=");
+            uart_writeHex((uint32_t)w->link);
+
+            uart_writeText(" keyed=");
+            uart_writeHex((uint32_t)w->keyed);
+
+            uart_writeText("\n");
+        }
+
+        if (w->rx_count == 4) {
+            w->dropped++;
+        } else {
+            unsigned int slot = (w->rx_head + w->rx_count) % 4;
+
+            memcpy(w->frames[slot], p, bytes);
+            w->frame_bytes[slot] = bytes;
+            w->rx_count++;
         }
     } else return HW_UNSUPPORTED; /* Glom aggregation is disabled during setup. */
     return HW_OK;
@@ -1001,23 +1037,32 @@ int wifi_join_start(Wifi* w, const unsigned char* ssid, unsigned int ssid_bytes,
             memset(join + 56, 0xff, 6);
             requested = variable(w, "join", 1, join, sizeof(join), NULL, 0, NULL);
         }
-        if (requested == HW_IO && w->state == 1) requested = control(w, 26, 1, target, sizeof(target), NULL, 0, NULL);
-        if (requested != HW_OK) {
-            result = HW_IO;
-            goto join_done;
-        }
         memcpy(w->join_ssid, ssid, ssid_bytes);
         w->join_ssid_bytes = ssid_bytes;
         w->join_start = w->bus.time_us(w->bus.context);
         w->joining = 1;
         w->join_result = HW_BUSY;
+
+        if (requested == HW_IO && w->state == 1)
+            requested = control(w, 26, 1, target, sizeof(target), NULL, 0, NULL);
+
+        if (requested != HW_OK) {
+            result = HW_IO;
+            goto join_done;
+        }
     }
 join_done:
     erase(pmk, sizeof(pmk)); erase(w->tx, sizeof(w->tx)); erase(w->control, sizeof(w->control));
     if (result != HW_OK) {
+        w->joining = 0;
         w->link = w->keyed = w->connected = 0;
         w->join_result = result;
-        if (w->state == 1) (void)disassociate(w);
+
+        erase(w->join_ssid, sizeof(w->join_ssid));
+        w->join_ssid_bytes = 0;
+
+        if (w->state == 1)
+            (void)disassociate(w);
     }
     w->busy = 0;
     return result;
