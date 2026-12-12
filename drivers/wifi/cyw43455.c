@@ -826,57 +826,10 @@ static void join_progress(Wifi* w) {
     if (w->bus.time_us(w->bus.context) - w->join_start >= 30000000U) join_finish(w, HW_TIMEOUT);
 }
 
-static int abort_scan(Wifi* w) {
-    unsigned char params[68] = {0};
-
-    memset(params + 36, 0xff, 6);
-
-    params[42] = 2;
-    params[43] = 0;
-
-    put32(params + 44, 0xffffffffU); // nprobes
-    put32(params + 48, 0xffffffffU); // active_time
-    put32(params + 52, 0xffffffffU); // passive_time
-    put32(params + 56, 0xffffffffU); // home_time
-
-    put32(params + 60, 1);
-    put16(params + 64, 0xffffU);
-
-    uart_writeText("[RADIO] Sending firmware scan abort\n");
-
-    int result = control(
-        w,
-        50,
-        1,
-        params,
-        sizeof(params),
-        NULL,
-        0,
-        NULL
-    );
-
-    erase(params, sizeof(params));
-
-    if (result != HW_OK) {
-        uart_writeText("[ERR] Firmware scan abort failed\n");
-        return result;
-    }
-
-    w->scanning = 0;
-    w->scanned = 1;
-    fw_scan_active = 0;
-
-    uart_writeText("[OK] Firmware scan aborted\n");
-
-    return HW_OK;
-}
-
-
 static int scan_progress(Wifi* w) {
     if (w->scanning &&
         w->bus.time_us(w->bus.context) - w->scan_start >= 15000000U) {
         uart_writeText("[WARN] Firmware scan timed out; aborting\n");
-        return abort_scan(w);
     }
 
     return HW_OK;
@@ -983,13 +936,55 @@ int wifi_join_start(Wifi* w, const unsigned char* ssid, unsigned int ssid_bytes,
         if ((need_disassoc ? disassociate(w) : HW_OK) != HW_OK || command_int(w, 22, 0) != HW_OK ||
             command_int(w, 134, 0) != HW_OK || var_int(w, "wpa_auth", 0) != HW_OK ||
             var_int(w, "sup_wpa", 0) != HW_OK) result = HW_IO;
+    
     } else {
-        put16(pmk, passphrase_bytes); put16(pmk + 2, 1); memcpy(pmk + 4, passphrase, passphrase_bytes);
+        put16(pmk, passphrase_bytes);
+        put16(pmk + 2, 1);
+        memcpy(pmk + 4, passphrase, passphrase_bytes);
+
         if ((need_disassoc ? disassociate(w) : HW_OK) != HW_OK ||
-            command_int(w, 22, 0) != HW_OK || command_int(w, 134, 4) != HW_OK || var_int(w, "wpa_auth", 128) != HW_OK ||
-            variable(w, "wpaie", 1, rsn, sizeof(rsn), NULL, 0, NULL) != HW_OK || var_int(w, "sup_wpa", 1) != HW_OK ||
-            control(w, 268, 1, pmk, sizeof(pmk), NULL, 0, NULL) != HW_OK) result = HW_IO;
+            command_int(w, 22, 0) != HW_OK ||
+            command_int(w, 134, 4) != HW_OK ||
+            var_int(w, "wpa_auth", 128) != HW_OK) {
+            result = HW_IO;
+        }
+
+        if (result == HW_OK) {
+            int ie_result = variable(
+                w, "wpaie", 1, rsn, sizeof(rsn),
+                NULL, 0, NULL
+            );
+
+            if (ie_result != HW_OK) {
+                if ((int32_t)w->control_status == -23) {
+                    uart_writeText(
+                        "[WARN] Firmware does not support wpaie; continuing\n"
+                    );
+                } else {
+                    uart_writeText("[ERR] Failed to configure wpaie\n");
+                    uart_writeText("[ERR] Firmware status=");
+                    uart_writeHex(w->control_status);
+                    uart_writeText("\n");
+
+                    result = ie_result;
+                }
+            }
+        }
+
+        if (result == HW_OK &&
+            var_int(w, "sup_wpa", 1) != HW_OK) {
+            uart_writeText("[ERR] Failed to enable firmware supplicant\n");
+            result = HW_IO;
+        }
+
+        if (result == HW_OK &&
+            control(w, 268, 1, pmk, sizeof(pmk),
+                    NULL, 0, NULL) != HW_OK) {
+            uart_writeText("[ERR] Failed to configure PMK\n");
+            result = HW_IO;
+        }
     }
+
 
     if (result == HW_OK) {
         /* Configuration commands may have drained events from a previous
