@@ -506,7 +506,7 @@ static int pump(Wifi* w) {
         if (skip > bytes) return reject_frame(w, "invalid network offset");
         p += skip; bytes -= skip;
         if (channel == 1) { dbg_events++; event(w, p, bytes); }
-        else if (bytes >= 14 && bytes <= WIFI_FRAME_MAX && w->connected && w->link && (w->keyed || w->open)) {
+        else if (bytes >= 14 && bytes <= WIFI_FRAME_MAX && (w->joining || (w->connected && w->link && (w->keyed || w->open)))) {
             if (w->rx_count == 4) w->dropped++;
             else {
                 unsigned int slot = (w->rx_head + w->rx_count) % 4;
@@ -829,7 +829,14 @@ static void join_progress(Wifi* w) {
 static int scan_progress(Wifi* w) {
     if (w->scanning &&
         w->bus.time_us(w->bus.context) - w->scan_start >= 15000000U) {
-        uart_writeText("[WARN] Firmware scan timed out; aborting\n");
+
+        uart_writeText("[WARN] Firmware scan timed out; no final ESCAN event received\n");
+
+        // Stop waiting locally, the firmware may still be scanning.
+        w->scanning = 0;
+        w->scanned = 0;
+
+        // IMPORTANT: Do not clear fw_scan_active here. firmware scan stopping is not confirmed
     }
 
     return HW_OK;
@@ -902,8 +909,8 @@ int wifi_join_start(Wifi* w, const unsigned char* ssid, unsigned int ssid_bytes,
     w->link = w->keyed = w->connected = 0; w->secure = 1; w->join_error = 0; w->rx_count = w->rx_head = 0;
     w->open = !passphrase_bytes;
     unsigned char pmk[68] = {0}, target[36] = {0};
-    static const unsigned char rsn[] = {0x30, 0x14, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4,
-                                        1, 0, 0, 0x0f, 0xac, 2, 0, 0};
+    //static const unsigned char rsn[] = {0x30, 0x14, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4,
+                                        //1, 0, 0, 0x0f, 0xac, 2, 0, 0};
     put32(target, ssid_bytes); memcpy(target + 4, ssid, ssid_bytes);
     quiet(w, 500000U, 30000000U);
     uart_writeText("[DBG] join: firmware scan active="); uart_writeHex((uint32_t)fw_scan_active);
@@ -934,8 +941,7 @@ int wifi_join_start(Wifi* w, const unsigned char* ssid, unsigned int ssid_bytes,
     int need_disassoc = (w->associated || w->link || w->connected) ? 1 : 0;
     if (w->open) {
         if ((need_disassoc ? disassociate(w) : HW_OK) != HW_OK || command_int(w, 22, 0) != HW_OK ||
-            command_int(w, 134, 0) != HW_OK || var_int(w, "wpa_auth", 0) != HW_OK ||
-            var_int(w, "sup_wpa", 0) != HW_OK) result = HW_IO;
+            command_int(w, 134, 0) != HW_OK || var_int(w, "wpa_auth", 0) != HW_OK) result = HW_IO;
     
     } else {
         put16(pmk, passphrase_bytes);
@@ -949,7 +955,7 @@ int wifi_join_start(Wifi* w, const unsigned char* ssid, unsigned int ssid_bytes,
             result = HW_IO;
         }
 
-        if (result == HW_OK) {
+        /*if (result == HW_OK) {
             int ie_result = variable(
                 w, "wpaie", 1, rsn, sizeof(rsn),
                 NULL, 0, NULL
@@ -969,20 +975,7 @@ int wifi_join_start(Wifi* w, const unsigned char* ssid, unsigned int ssid_bytes,
                     result = ie_result;
                 }
             }
-        }
-
-        if (result == HW_OK &&
-            var_int(w, "sup_wpa", 1) != HW_OK) {
-            uart_writeText("[ERR] Failed to enable firmware supplicant\n");
-            result = HW_IO;
-        }
-
-        if (result == HW_OK &&
-            control(w, 268, 1, pmk, sizeof(pmk),
-                    NULL, 0, NULL) != HW_OK) {
-            uart_writeText("[ERR] Failed to configure PMK\n");
-            result = HW_IO;
-        }
+        }*/ // Disabled for now
     }
 
 
