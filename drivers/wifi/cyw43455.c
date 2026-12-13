@@ -387,55 +387,55 @@ static int pump(Wifi* w) {
         memcpy(w->control, p + 16, w->control_length);
         w->control_ready = 1;
     }
-    else if (channel == 1 || channel == 2) {
-        if (bytes < 14 || bytes > WIFI_FRAME_MAX)
-            return HW_OK;
+    else if (channel == 1) {
+        static unsigned int event_dump_count;
 
-        uint16_t ether_type =
-            ((uint16_t)p[12] << 8) | p[13];
+        if (event_dump_count++ < 16) {
+            uart_writeText("[DBG] WLAN EVENT raw:");
 
-        int authenticated =
-            w->connected && w->link && (w->keyed || w->open);
+            unsigned int dump_bytes = bytes < 48 ? bytes : 48;
 
-        if (w->joining && ether_type != 0x888E)
-            return HW_OK;
-
-        if (!w->joining && !authenticated)
-            return HW_OK;
-
-        static unsigned int dbg_data_frames;
-
-        if (dbg_data_frames++ < 32) {
-            uart_writeText("[DBG] WLAN RX ethertype=");
-            uart_writeHex(ether_type);
-
-            uart_writeText(" bytes=");
-            uart_writeHex(bytes);
-
-            uart_writeText(" joining=");
-            uart_writeHex((uint32_t)w->joining);
-
-            uart_writeText(" associated=");
-            uart_writeHex((uint32_t)w->associated);
-
-            uart_writeText(" link=");
-            uart_writeHex((uint32_t)w->link);
-
-            uart_writeText(" keyed=");
-            uart_writeHex((uint32_t)w->keyed);
+            for (unsigned int i = 0; i < dump_bytes; i++) {
+                uart_writeText(" ");
+                uart_writeHex(p[i]);
+            }
 
             uart_writeText("\n");
         }
 
-        if (w->rx_count == 4) {
-            w->dropped++;
-        } else {
-            unsigned int slot = (w->rx_head + w->rx_count) % 4;
+        return HW_OK;
+    } else if (channel == 2) {
+        if (bytes < 4)
+            return HW_OK;
 
-            memcpy(w->frames[slot], p, bytes);
-            w->frame_bytes[slot] = bytes;
-            w->rx_count++;
-        }
+        // BCDC protocol version must be 2
+        if (((p[0] & 0xF0U) >> 4) != 2U)
+            return HW_PROTOCOL;
+
+        unsigned int ethernet_offset =
+            4U + ((unsigned int)p[3] * 4U);
+
+        if (ethernet_offset > bytes)
+            return HW_PROTOCOL;
+
+        unsigned char* ethernet = p + ethernet_offset;
+        unsigned int ethernet_bytes = bytes - ethernet_offset;
+
+        if (ethernet_bytes < 14 || ethernet_bytes > WIFI_FRAME_MAX)
+            return HW_OK;
+
+        uint16_t ether_type =
+            ((uint16_t)ethernet[12] << 8) | ethernet[13];
+
+        uart_writeText("[DBG] WLAN DATA ethertype=");
+        uart_writeHex(ether_type);
+
+        uart_writeText(" bytes=");
+        uart_writeHex(ethernet_bytes);
+
+        uart_writeText("\n");
+
+        // Don't queue anything yet, framing is still being validated
     } else return HW_UNSUPPORTED; /* Glom aggregation is disabled during setup. */
     return HW_OK;
 }
@@ -558,6 +558,12 @@ static int variable(Wifi* w, const char* name, int set, const void* value, unsig
     memcpy(request, name, name_bytes + 1);
     if (bytes) memcpy(request + name_bytes + 1, value, bytes);
     int result = control(w, set ? 263U : 262U, set, request, name_bytes + 1 + bytes, output, capacity, actual);
+    if (result != HW_OK) {
+        uart_writeText("[DBG] IOVAR failed: ");
+        uart_writeText(name);
+        uart_writeText(set ? " (SET)\n" : " (GET)\n");
+    }
+
     erase(request, sizeof(request));
     return result;
 }
@@ -565,6 +571,30 @@ static int var_int(Wifi* w, const char* name, uint32_t value) {
     unsigned char data[4]; put32(data, value);
     return variable(w, name, 1, data, 4, NULL, 0, NULL);
 }
+
+static int var_int_get(Wifi* w, const char* name, uint32_t* value) {
+    unsigned char data[4] = {0};
+    unsigned int actual = 0;
+
+    int result = variable(
+        w, name, 0,
+        NULL, 0,
+        data, sizeof(data),
+        &actual
+    );
+
+    if (result == HW_OK) {
+        if (actual != sizeof(data)) {
+            result = HW_PROTOCOL;
+        } else {
+            *value = le32(data);
+        }
+    }
+
+    erase(data, sizeof(data));
+    return result;
+}
+
 static int command_int(Wifi* w, uint32_t command, uint32_t value) {
     unsigned char data[4]; put32(data, value);
     return control(w, command, 1, data, 4, NULL, 0, NULL);
@@ -869,6 +899,18 @@ int wifi_join_start(Wifi* w, const unsigned char* ssid, unsigned int ssid_bytes,
         put16(pmk, passphrase_bytes);
         put16(pmk + 2, 1);
         memcpy(pmk + 4, passphrase, passphrase_bytes);
+
+        uint32_t current_wpa_auth = 0;
+
+        int probe = var_int_get(w, "wpa_auth", &current_wpa_auth);
+
+        uart_writeText("[DBG] wpa_auth GET result=");
+        uart_writeHex((uint32_t)probe);
+
+        uart_writeText(" value=");
+        uart_writeHex(current_wpa_auth);
+
+        uart_writeText("\n");
 
         if ((need_disassoc ? disassociate(w) : HW_OK) != HW_OK ||
             command_int(w, 22, 0) != HW_OK ||
