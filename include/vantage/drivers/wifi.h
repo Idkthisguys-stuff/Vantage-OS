@@ -5,6 +5,7 @@
 #define WIFI_PACKET_MAX 8192U
 #define WIFI_NVRAM_MAX 16384U
 #define WIFI_SCAN_LIMIT 16U
+#define WIFI_EAPOL_QUEUE 4U
 
 enum WifiSecurity {
     WIFI_OPEN, WIFI_WEP, WIFI_WPA, WIFI_WPA2, WIFI_WPA3, WIFI_WPA2_WPA3, WIFI_ENTERPRISE, WIFI_OTHER
@@ -66,6 +67,12 @@ typedef struct {
     uint32_t boot_observed, boot_interrupts, boot_mailbox, boot_ram_tail, boot_ram_tail_valid;
     const char* boot_frame_error;
     uint32_t boot_frame_header[3];
+    unsigned int eapol_head, eapol_count;
+    unsigned int eapol_bytes[WIFI_EAPOL_QUEUE];
+    unsigned char eapol_frames[WIFI_EAPOL_QUEUE][WIFI_FRAME_MAX];
+    uint32_t last_event;
+    uint32_t last_event_status;
+    uint32_t last_event_reason;
 } Wifi;
 
 WifiBus wifi_sdio_bus(Sdio* host);
@@ -104,3 +111,6 @@ int wifi_rssi(Wifi* wifi, int32_t* dbm);
 int wifi_send(Wifi* wifi, const void* ethernet, unsigned int bytes);
 /* Returns byte count, zero when no packet is queued, or a negative HwResult. */
 int wifi_receive(Wifi* wifi, void* ethernet, unsigned int capacity);
+
+int wifi_eapol_send(Wifi* wifi, const void* frame, unsigned int bytes);
+int wifi_eapol_receive(Wifi* wifi, void* frame, unsigned int capacity);
