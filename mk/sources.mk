@@ -65,7 +65,8 @@ DRIVER_SOURCES := \
     drivers/wifi/bus.c \
     drivers/wifi/cyw43455.c \
     drivers/wifi/nvram.c \
-    drivers/wifi/sdio.c
+    drivers/wifi/sdio.c \
+    drivers/wifi/wpa2.c
 
 ifeq ($(USB),1)
 DRIVER_SOURCES += drivers/input/usb_hid.c

@@ -81,6 +81,7 @@ int wifi_nvram_pack(const unsigned char* text, size_t bytes, unsigned char* outp
 /* CYW43455 only (chip 0x4345 revision 6), polling, firmware WPA2-PSK offload.
  * Buffers and state must be private kernel memory, retained for driver lifetime.
  * Firmware/NVRAM/CLM must match this board; country is explicit, not guessed. */
+ int wifi_assoc_req_ies(Wifi* wifi, unsigned char* out, unsigned int capacity, unsigned int* bytes);
 int wifi_boot(Wifi* wifi, const WifiBus* bus, const WifiFirmware* firmware);
 typedef void (*WifiBootTrace)(const char* stage, int result, uint32_t firmware_status);
 int wifi_boot_traced(Wifi* wifi, const WifiBus* bus, const WifiFirmware* firmware,

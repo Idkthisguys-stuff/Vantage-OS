@@ -1295,6 +1295,29 @@ int wifi_rssi(Wifi* w, int32_t* dbm) {
     return result;
 }
 
+int wifi_assoc_req_ies(Wifi* w, unsigned char* out, unsigned int capacity, unsigned int* bytes) {
+    if (!out || !bytes || !capacity) return HW_INVALID;
+    int result = enter(w);
+    if (result != HW_OK) return result;
+    if (!w->associated) { w->busy = 0; return HW_OFF; }
+    unsigned char info[512] = {0};
+    unsigned int actual = 0;
+    uint32_t req_len = 0;
+    result = variable(w, "assoc_info", 0, NULL, 0, info, sizeof(info), &actual);
+    if (result == HW_OK) {
+        if (actual < 8) result = HW_PROTOCOL;
+        else req_len = le32(info);
+    }
+    if (result == HW_OK && !req_len) result = HW_OFF;
+    if (result == HW_OK && req_len > capacity) result = HW_NO_SPACE;
+    if (result == HW_OK) {
+        result = variable(w, "assoc_req_ies", 0, NULL, 0, out, req_len, &actual);
+        if (result == HW_OK) *bytes = actual < req_len ? actual : req_len;
+    }
+    w->busy = 0;
+    return result;
+}
+
 int wifi_receive(Wifi* w, void* ethernet, unsigned int capacity) {
     if (!ethernet) return HW_INVALID;
     int result = enter(w);

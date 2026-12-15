@@ -2,6 +2,7 @@
  * followed Linux iproc-rng200. The register map remains a hardware reference. */
 #include <vantage/kernel/net.h>
 #include <vantage/platform/pi4/drivers.h>
+#include <vantage/drivers/wpa2.h>
 
 #define RNG_BASE 0xfe104000ULL
 #define RNG_CTRL 0x00U
@@ -14,6 +15,8 @@
 #define RNG_MODE_MASK 0x1fffU
 #define RNG_MODE_RUN 1U
 #define RNG_DEADLINE_US 100000U
+
+static Wpa2 supplicant;
 
 static const HwOps* rng_io;
 static uint64_t weak_state;
@@ -114,7 +117,9 @@ int net_entropy(void* data, unsigned int bytes) {
 
 static int link_poll(void* context) {
     int result = wifi_poll(context);
-    return result < 0 ? NET_IO : result;
+    if (result < 0) return NET_IO;
+    if (wpa2_step(&supplicant, context) > 0 && result == 0) result = 1;
+    return result;
 }
 
 static int link_send(void* context, const void* frame, unsigned int bytes) {
@@ -130,8 +135,13 @@ static int link_receive(void* context, void* frame, unsigned int capacity) {
 static int link_join(void* context, const unsigned char* ssid, unsigned int ssid_bytes,
                      const unsigned char* passphrase, unsigned int passphrase_bytes, uint32_t flags) {
     if (flags & ~NET_JOIN_HIDDEN) return NET_BAD;
+    if (passphrase_bytes) {
+        if (wpa2_begin(&supplicant, ssid, ssid_bytes, passphrase, passphrase_bytes,
+                       ((const Wifi*)context)->mac, net_entropy) != HW_OK) return NET_BAD;
+    }
     int result = wifi_join_start(context, ssid, ssid_bytes, passphrase, passphrase_bytes,
                                  (flags & NET_JOIN_HIDDEN) ? WIFI_JOIN_HIDDEN : 0);
+    if (result != HW_OK) wpa2_end(&supplicant);
     if (result == HW_OK) return 0;
     if (result == HW_INVALID) return NET_BAD;
     if (result == HW_BUSY) return NET_BUSY;
@@ -143,7 +153,10 @@ static int link_join_status(void* context) {
     case HW_OK: return 1;
     case HW_BUSY: return NET_AGAIN;
     case HW_OFF: return NET_OFFLINE;
-    case HW_IO: return ((const Wifi*)context)->join_missing ? NET_NOT_FOUND : NET_AUTH;
+    case HW_IO:
+        if (((const Wifi*)context)->join_missing) return NET_NOT_FOUND;
+        if (supplicant.m2_sent && !supplicant.m3_count) return NET_AUTH;
+        return NET_IO;
     case HW_TIMEOUT: return NET_TIMEOUT;
     default: return NET_IO;
     }
