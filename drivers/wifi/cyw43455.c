@@ -455,46 +455,32 @@ static int pump(Wifi* w) {
 
         uart_writeText("\n");
 
-        if (w->joining && (event == 6 || event == 12)) {
-            w->last_event = event;
-            w->last_event_status = status;
-            w->last_event_reason = reason;
+        w->last_event = event;
+        w->last_event_status = status;
+        w->last_event_reason = reason;
 
-            switch (event) {
-                case 0:
-                    if (status == 0) {
-                        w->associated = 1;
-                    } else {
-                        w->join_error = HW_IO;
-                        w->join_missing = (status == 3);
-                    }
-                    break;
-
-                case 16:
-                    w->link = !!(flags & 1U);
-
-                    if (!w->link) {
-                        w->keyed = 0;
-                        w->connected = 0;
-                    }
-                    break;
-
-                case 6:
-                case 12:
-                    w->associated = 0;
-                    w->link = 0;
-                    w->keyed = 0;
-                    w->connected = 0;
-
-                    if (w->joining)
-                        w->join_error = HW_IO;
-                    break;
-
-                default:
-                    break;
+        switch (event) {
+        case 0:
+            if (!w->joining) break;
+            if (status == 0) w->associated = 1;
+            else {
+                w->join_error = HW_IO;
+                w->join_missing = (status == 3);
             }
+            break;
+        case 16:
+            if (flags & 1U) { if (w->joining || w->connected) w->link = 1; }
+            else if (w->associated || w->connected) {
+                w->associated = w->link = w->keyed = w->connected = 0;
+                if (w->joining) w->join_error = HW_IO;
+            }
+            break;
+        case 5: case 6: case 11: case 12:
+            if (!w->associated && !w->connected) break;
+            w->associated = w->link = w->keyed = w->connected = 0;
+            if (w->joining) w->join_error = HW_IO;
+            break;
         }
-
         return HW_OK;
     } else if (channel == 2) {
         if (bytes < 4)
@@ -1216,6 +1202,28 @@ join_done:
         if (w->state == 1)
             (void)disassociate(w);
     }
+    w->busy = 0;
+    return result;
+}
+
+int wifi_install_key(Wifi* w, uint32_t index, const uint8_t key[16], const uint8_t* ea, int primary) {
+    unsigned char k[164] = {0};
+    put32(k, index); put32(k + 4, 16); memcpy(k + 8, key, 16);
+    put32(k + 112, 4);
+    put32(k + 116, primary ? 2U : 0U);
+    if (ea) memcpy(k + 156, ea, 6);
+    int result = enter(w);
+    if (result != HW_OK) { erase(k, sizeof(k)); return result; }
+    result = control(w, 45, 1, k, sizeof(k), NULL, 0, NULL);
+    w->busy = 0;
+    erase(k, sizeof(k));
+    return result;
+}
+
+int wifi_set_keyed(Wifi* w) {
+    int result = enter(w);
+    if (result != HW_OK) return result;
+    if (w->associated && w->link) w->keyed = 1; else result = HW_OFF;
     w->busy = 0;
     return result;
 }

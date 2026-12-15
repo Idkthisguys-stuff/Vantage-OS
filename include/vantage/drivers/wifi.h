@@ -110,6 +110,8 @@ int wifi_scan_start(Wifi* wifi);
 int wifi_scan_status(const Wifi* wifi);
 int wifi_rssi(Wifi* wifi, int32_t* dbm);
 int wifi_send(Wifi* wifi, const void* ethernet, unsigned int bytes);
+int wifi_install_key(Wifi* w, uint32_t index, const uint8_t key[16], const uint8_t* ea, int primary);
+int wifi_set_keyed(Wifi* w);
 /* Returns byte count, zero when no packet is queued, or a negative HwResult. */
 int wifi_receive(Wifi* wifi, void* ethernet, unsigned int capacity);
 

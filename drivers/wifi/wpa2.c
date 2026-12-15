@@ -229,6 +229,8 @@ int wpa2_step(Wpa2* s, Wifi* w) {
 
     if (!s->have_rsn) {
         if (!w->associated) return 0;
+        if (s->rsn_tries && now - s->t_rsn < 100000U) return 0;
+        s->t_rsn = now;
         uint8_t ies[512]; unsigned int n = 0;
         if (wifi_assoc_req_ies(w, ies, sizeof(ies), &n) == HW_OK) {
             for (unsigned int i = 0; i + 2 <= n && !s->have_rsn; i += 2U + ies[i + 1]) {

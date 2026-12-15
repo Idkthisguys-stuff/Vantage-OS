@@ -8,7 +8,8 @@ enum {
     WPA2_WAIT_M1,
     WPA2_WAIT_M3,
     WPA2_M3_VERIFIED,
-    WPA2_FAILED
+    WPA2_FAILED,
+    WPA2_DONE
 };
 
 enum {
@@ -16,7 +17,9 @@ enum {
     WPA2_NO_RSN,
     WPA2_NO_ENTROPY,
     WPA2_SEND_FAILED,
-    WPA2_M1_TIMEOUT
+    WPA2_M1_TIMEOUT,
+    WPA2_BAD_M3,
+    WPA2_KEY_INSTALL
 };
 
 typedef int (*Wpa2Random)(void* data, unsigned int bytes);
@@ -32,6 +35,7 @@ typedef struct {
     unsigned int m1_count, m2_sent, m3_count;
     Wpa2Random random;
     uint8_t frame[WIFI_FRAME_MAX];
+    uint32_t t_rsn;
 } Wpa2;
 
 int wpa2_begin(Wpa2* s, const unsigned char* ssid, unsigned int ssid_bytes, const unsigned char* passphrase, unsigned int passphrase_bytes, const unsigned char mac[6], Wpa2Random random);
