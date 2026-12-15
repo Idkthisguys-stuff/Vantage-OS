@@ -112,8 +112,10 @@ int wifi_rssi(Wifi* wifi, int32_t* dbm);
 int wifi_send(Wifi* wifi, const void* ethernet, unsigned int bytes);
 int wifi_install_key(Wifi* w, uint32_t index, const uint8_t key[16], const uint8_t* ea, int primary);
 int wifi_set_keyed(Wifi* w);
+int wifi_ping(Wifi* wifi);
 /* Returns byte count, zero when no packet is queued, or a negative HwResult. */
 int wifi_receive(Wifi* wifi, void* ethernet, unsigned int capacity);
 
 int wifi_eapol_send(Wifi* wifi, const void* frame, unsigned int bytes);
 int wifi_eapol_receive(Wifi* wifi, void* frame, unsigned int capacity);
+int command_int(Wifi* w, uint32_t command, uint32_t value);

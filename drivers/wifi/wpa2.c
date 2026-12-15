@@ -22,6 +22,79 @@ static int is_zero(const uint8_t* p, unsigned int n) {
 typedef struct { uint32_t h[5]; uint64_t bytes; uint8_t buf[64]; unsigned int n; } Sha1;
 static uint32_t rol(uint32_t x, unsigned int n) { return (x << n) | (x >> (32 - n)); }
 
+static uint8_t sb[256], isb[256]; static int aes_ready;
+static uint8_t rotl8(uint8_t x, int s) { return (uint8_t)((x << s) | (x >> (8 - s))); }
+static uint8_t xt(uint8_t x) { return (uint8_t)((x << 1) ^ ((x & 0x80) ? 0x1B : 0)); }
+static uint8_t gm(uint8_t x, uint8_t y) { uint8_t r = 0; while (y) { if (y & 1) r ^= x; x = xt(x); y >>= 1; } return r; }
+
+static void aes_tables(void) {
+    if (aes_ready) return;
+    uint8_t p = 1, q = 1;
+    do {
+        p = (uint8_t)(p ^ (uint8_t)(p << 1) ^ ((p & 0x80) ? 0x1B : 0));
+        q ^= (uint8_t)(q << 1); q ^= (uint8_t)(q << 2); q ^= (uint8_t)(q << 4);
+        if (q & 0x80) q ^= 0x09;
+        sb[p] = (uint8_t)(q ^ rotl8(q,1) ^ rotl8(q,2) ^ rotl8(q,3) ^ rotl8(q,4) ^ 0x63);
+    } while (p != 1);
+    sb[0] = 0x63;
+    for (unsigned int i = 0; i < 256; i++) isb[sb[i]] = (uint8_t)i;
+    aes_ready = 1;
+}
+
+static void aes_expand(const uint8_t key[16], uint8_t rk[176]) {
+    memcpy(rk, key, 16);
+    uint8_t rc = 1, t[4];
+    for (unsigned int i = 16; i < 176; i += 4) {
+        memcpy(t, rk + i - 4, 4);
+        if (i % 16 == 0) {
+            uint8_t x = t[0];
+            t[0] = (uint8_t)(sb[t[1]] ^ rc); t[1] = sb[t[2]]; t[2] = sb[t[3]]; t[3] = sb[x];
+            rc = xt(rc);
+        }
+        for (unsigned int j = 0; j < 4; j++) rk[i + j] = (uint8_t)(rk[i - 16 + j] ^ t[j]);
+    }
+}
+
+static void aes_dec(const uint8_t rk[176], const uint8_t in[16], uint8_t out[16]) {
+    uint8_t s[16], t[16];
+    for (unsigned int i = 0; i < 16; i++) s[i] = (uint8_t)(in[i] ^ rk[160 + i]);
+    for (int r = 9; r >= 0; r--) {
+        for (unsigned int c = 0; c < 4; c++)
+            for (unsigned int row = 0; row < 4; row++)
+                t[((c + row) & 3) * 4 + row] = isb[s[c * 4 + row]];   /* InvShiftRows + InvSubBytes */
+        for (unsigned int i = 0; i < 16; i++) s[i] = (uint8_t)(t[i] ^ rk[r * 16 + i]);
+        if (r) for (unsigned int c = 0; c < 4; c++) {                  /* InvMixColumns */
+            uint8_t a0 = s[c*4], a1 = s[c*4+1], a2 = s[c*4+2], a3 = s[c*4+3];
+            s[c*4]   = (uint8_t)(gm(a0,14) ^ gm(a1,11) ^ gm(a2,13) ^ gm(a3,9));
+            s[c*4+1] = (uint8_t)(gm(a0,9)  ^ gm(a1,14) ^ gm(a2,11) ^ gm(a3,13));
+            s[c*4+2] = (uint8_t)(gm(a0,13) ^ gm(a1,9)  ^ gm(a2,14) ^ gm(a3,11));
+            s[c*4+3] = (uint8_t)(gm(a0,11) ^ gm(a1,13) ^ gm(a2,9)  ^ gm(a3,14));
+        }
+    }
+    memcpy(out, s, 16);
+}
+
+static int aes_unwrap(const uint8_t kek[16], const uint8_t* in, unsigned int len, uint8_t* out) {
+    if (len < 24 || len % 8) return -1;
+    aes_tables();
+    uint8_t rk[176], a[8], b[16];
+    unsigned int n = len / 8 - 1;
+    aes_expand(kek, rk);
+    memcpy(a, in, 8); memcpy(out, in + 8, 8 * n);
+    for (int j = 5; j >= 0; j--) {
+        for (unsigned int i = n; i >= 1; i--) {
+            unsigned int t = n * (unsigned int)j + i;
+            memcpy(b, a, 8); b[7] ^= (uint8_t)t; b[6] ^= (uint8_t)(t >> 8);
+            memcpy(b + 8, out + 8 * (i - 1), 8);
+            aes_dec(rk, b, b);
+            memcpy(a, b, 8); memcpy(out + 8 * (i - 1), b + 8, 8);
+        }
+    }
+    uint8_t d = 0; for (unsigned int i = 0; i < 8; i++) d |= (uint8_t)(a[i] ^ 0xA6);
+    wipe(rk, sizeof(rk)); wipe(b, sizeof(b));
+    return d ? -1 : 0;
+}
+
 static void sha1_init(Sha1* s) {
     s->h[0] = 0x67452301U; s->h[1] = 0xEFCDAB89U; s->h[2] = 0x98BADCFEU;
     s->h[3] = 0x10325476U; s->h[4] = 0xC3D2E1F0U; s->bytes = 0; s->n = 0;
@@ -174,6 +247,12 @@ static int make_snonce(Wpa2* s) {
     return 0;
 }
 
+static void probe(Wifi* w, const char* where) {
+    uart_writeText("[WPA2] probe "); uart_writeText(where); uart_writeText(": ");
+    int r = wifi_ping(w);
+    uart_writeText(r == HW_OK ? "ioctl answered\n" : "ioctl FAILED\n");
+}
+
 static void on_m1(Wpa2* s, Wifi* w, const uint8_t* f, const uint8_t* k) {
     uart_writeText("[WPA2] M1 received\n");
     if (is_zero(k + K_NONCE, 32)) return;
@@ -193,19 +272,69 @@ static void on_m1(Wpa2* s, Wifi* w, const uint8_t* f, const uint8_t* k) {
     }
     s->m2_sent++; s->state = WPA2_WAIT_M3;
     uart_writeText("[WPA2] M2 sent\n");
+    if (s->m2_sent == 1) probe(w, "after M2");
 }
 
-static void on_m3(Wpa2* s, const uint8_t* f, const uint8_t* k, unsigned int body) {
+static int send_m4(Wpa2* s, Wifi* w, uint8_t eapol_version, const uint8_t* m3_keylen) {
+    uint8_t f[14 + EAPOL_HDR + KEY_BODY] = {0};
+    memcpy(f, s->aa, 6); memcpy(f + 6, s->spa, 6); f[12] = 0x88; f[13] = 0x8e;
+    uint8_t* pdu = f + 14;
+    pdu[0] = eapol_version; pdu[1] = 3; pdu[2] = 0; pdu[3] = KEY_BODY;
+    uint8_t* k = pdu + EAPOL_HDR;
+    k[0] = 2; k[K_INFO] = 0x03; k[K_INFO + 1] = 0x0A;
+    k[3] = m3_keylen[0]; k[4] = m3_keylen[1];
+    memcpy(k + K_REPLAY, s->replay, 8);
+    eapol_mic(s->ptk, pdu, EAPOL_HDR + KEY_BODY, k + K_MIC);
+    int r = wifi_eapol_send(w, f, sizeof(f));
+    wipe(f, sizeof(f));
+    return r;
+}
+
+static void on_m3(Wpa2* s, Wifi* w, const uint8_t* f, const uint8_t* k, unsigned int body) {
     if (s->state != WPA2_WAIT_M3) return;
     if (memcmp(k + K_REPLAY, s->replay, 8) <= 0) return;
     if (memcmp(k + K_NONCE, s->anonce, 32)) return;
     uint8_t mic[16];
     eapol_mic(s->ptk, f + 14, EAPOL_HDR + body, mic);
-    int ok = ct_equal(mic, k + K_MIC, 16);
-    wipe(mic, sizeof(mic));
+    int ok = ct_equal(mic, k + K_MIC, 16); wipe(mic, 16);
     if (!ok) { uart_writeText("[WPA2] M3 MIC mismatch (dropped)\n"); return; }
-    s->m3_count++; s->state = WPA2_M3_VERIFIED;
-    uart_writeText("[WPA2] M3 MIC verified: passphrase and PTK are correct\n");
+    s->m3_count++;
+
+    unsigned int dlen = rd16(k + K_DLEN);
+    uint8_t plain[256], gtk[16]; unsigned int gtk_id = 0; int have_gtk = 0;
+    if (dlen < 24 || dlen % 8 || dlen - 8 > sizeof(plain) ||
+        aes_unwrap(s->ptk + 16, k + KEY_BODY, dlen, plain)) {
+        fail(s, WPA2_BAD_M3, "M3 key data unwrap failed"); return;
+    }
+    for (unsigned int i = 0; i + 2 <= dlen - 8; ) {
+        unsigned int id = plain[i], len = plain[i + 1];
+        if (id == 0xdd && len == 0) break;
+        if (i + 2 + len > dlen - 8) break;
+        if (id == 0xdd && len >= 4 + 2 + 16 && !memcmp(plain + i + 2, "\x00\x0f\xac\x01", 4)) {
+            gtk_id = plain[i + 6] & 3U;
+            memcpy(gtk, plain + i + 8, 16); have_gtk = 1;
+        }
+        i += 2 + len;
+    }
+    wipe(plain, sizeof(plain));
+    if (!have_gtk) { fail(s, WPA2_BAD_M3, "no GTK KDE in M3"); return; }
+
+    memcpy(s->replay, k + K_REPLAY, 8);
+    int r = send_m4(s, w, f[14], k + 3);
+    if (r != HW_OK) { wipe(gtk, 16); fail(s, WPA2_SEND_FAILED, "M4 send"); return; }
+    uart_writeText("[WPA2] M4 sent\n");
+    probe(w, "after M4");
+
+    command_int(w, 86, 0);
+
+    if (wifi_install_key(w, 0, s->ptk + 32, s->aa, 0) != HW_OK ||
+        wifi_install_key(w, gtk_id, gtk, NULL, 1) != HW_OK ||
+        wifi_set_keyed(w) != HW_OK) {
+        wipe(gtk, 16); fail(s, WPA2_KEY_INSTALL, "key install"); return;
+    }
+    wipe(gtk, 16);
+    s->state = WPA2_DONE;
+    uart_writeText("[WPA2] keys installed\n");
 }
 
 static void on_frame(Wpa2* s, Wifi* w, unsigned int n) {
@@ -218,7 +347,7 @@ static void on_frame(Wpa2* s, Wifi* w, unsigned int n) {
     if (KEY_BODY + rd16(k + K_DLEN) > body) return;
     unsigned int info = rd16(k + K_INFO);
     if (info == 0x008A) on_m1(s, w, f, k);
-    else if ((info & 7U) == 2U && (info & 0x01C8U) == 0x01C8U) on_m3(s, f, k, body);
+    else if ((info & 7U) == 2U && (info & 0x01C8U) == 0x01C8U) on_m3(s, w, f, k, body);
     else { uart_writeText("[WPA2] ignoring key_info="); uart_writeHex(info); uart_writeText("\n"); }
 }
 

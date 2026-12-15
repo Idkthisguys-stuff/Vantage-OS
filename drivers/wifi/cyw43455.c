@@ -703,7 +703,7 @@ static int var_int_get(Wifi* w, const char* name, uint32_t* value) {
     return result;
 }
 
-static int command_int(Wifi* w, uint32_t command, uint32_t value) {
+int command_int(Wifi* w, uint32_t command, uint32_t value) {
     unsigned char data[4]; put32(data, value);
     return control(w, command, 1, data, 4, NULL, 0, NULL);
 }
@@ -1299,6 +1299,14 @@ int wifi_rssi(Wifi* w, int32_t* dbm) {
     result = control(w, 127, 0, NULL, 0, value, sizeof(value), &actual);
     if (result == HW_OK && actual >= 4) *dbm = (int32_t)le32(value);
     else if (result == HW_OK) result = HW_PROTOCOL;
+    w->busy = 0;
+    return result;
+}
+
+int wifi_ping(Wifi* w) {
+    int result = enter(w);
+    if (result != HW_OK) return result;
+    result = command_int(w, 86, 0);
     w->busy = 0;
     return result;
 }
