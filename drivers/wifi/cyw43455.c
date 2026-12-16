@@ -8,6 +8,10 @@
 #define ENUM_BASE 0x18000000U
 #define EROM_BYTES 4096U
 #define CLOCK_CSR 0x1000eU
+
+static int awaiting_reply;
+static uint32_t spec_last;
+
 enum {
     SDPCM_VERSION = 4, SDIO_FRAME_INDICATION = 0x40, SDIO_HOST_MAILBOX = 0x80,
     MAILBOX_DEVICE_READY = 0x02, MAILBOX_FIRMWARE_READY = 0x08,
@@ -23,6 +27,7 @@ static unsigned int be16(const unsigned char* p) {
     return ((unsigned int)p[0] << 8) | p[1];
 }
 
+
 static void put16(unsigned char* p, unsigned int value) { p[0] = (unsigned char)value; p[1] = (unsigned char)(value >> 8); }
 static void put32(unsigned char* p, uint32_t value) {
     for (unsigned int i = 0; i < 4; i++) p[i] = (unsigned char)(value >> (i * 8));
@@ -37,6 +42,7 @@ static void erase(void* memory, size_t bytes) {
     while (bytes--) *p++ = 0;
 }
 static const char* fail_where;
+static int soft_timeout;
 static int fw_scan_active;
 static unsigned int dbg_frames, dbg_ctl, dbg_ctl_id, dbg_ctl_cmd, dbg_events,
                     dbg_credit, dbg_idle, dbg_zero, dbg_int;
@@ -303,6 +309,53 @@ static int reject_frame(Wifi* w, const char* why) {
     return HW_PROTOCOL;
 }
 
+static void escan_partial(Wifi* w, const unsigned char* d, unsigned int n) {
+    if (n < 12 + 124 || le16(d + 10) != 1) return;
+    const unsigned char* b = d + 12;
+    uint32_t length = le32(b + 4);
+    unsigned int ie_off = le16(b + 116), ie_len = (unsigned int)le32(b + 120);
+    if (length > n - 12 || ie_off < 116 || ie_off > length || ie_len > length - ie_off) return;
+    unsigned int ssid_len = b[18];
+    if (!ssid_len || ssid_len > 32) return;
+
+    unsigned int slot = w->bss_count;
+    for (unsigned int i = 0; i < w->bss_count; i++)
+        if (!memcmp(w->bss[i].bssid, b + 8, 6)) { slot = i; break; }
+    if (slot == WIFI_SCAN_LIMIT) return;
+    int16_t rssi = (int16_t)le16(b + 78);
+    if (slot < w->bss_count && w->bss[slot].rssi >= rssi) return;
+
+    WifiBss* e = &w->bss[slot];
+    memset(e, 0, sizeof(*e));
+    memcpy(e->bssid, b + 8, 6);
+    e->ssid_bytes = (uint8_t)ssid_len; memcpy(e->ssid, b + 19, ssid_len);
+    e->rssi = rssi;
+    e->channel = b[88] ? b[88] : (uint8_t)(le16(b + 72) & 0xff);
+
+    int rsn = 0, wpa = 0, psk = 0, sae = 0, eap = 0;
+    const unsigned char* ie = b + ie_off;
+    for (unsigned int i = 0; i + 2 <= ie_len; i += 2U + ie[i + 1]) {
+        unsigned int l = ie[i + 1];
+        if (i + 2 + l > ie_len) break;
+        if (ie[i] == 48 && l >= 8) {
+            rsn = 1;
+            unsigned int o = i + 2 + 2 + 4;
+            unsigned int pc = o + 2 <= i + 2 + l ? le16(ie + o) : 0;
+            o += 2 + 4 * pc;
+            if (o + 2 <= i + 2 + l) {
+                unsigned int ac = le16(ie + o); o += 2;
+                for (unsigned int k = 0; k < ac && o + 4 <= i + 2 + l; k++, o += 4) {
+                    unsigned int t = ie[o + 3];
+                    if (t == 2 || t == 6) psk = 1; else if (t == 8) sae = 1; else eap = 1;
+                }
+            }
+        } else if (ie[i] == 221 && l >= 4 && !memcmp(ie + i + 2, "\x00\x50\xf2\x01", 4)) wpa = 1;
+    }
+    e->security = rsn ? (sae && psk ? WIFI_WPA2_WPA3 : sae ? WIFI_WPA3 : (eap && !psk) ? WIFI_ENTERPRISE : WIFI_WPA2)
+                : wpa ? WIFI_WPA : (le16(b + 16) & 0x10) ? WIFI_WEP : WIFI_OPEN;
+    if (slot == w->bss_count) w->bss_count++;
+}
+
 
 static int pump(Wifi* w) {
     uint32_t interrupts, mailbox;
@@ -335,23 +388,31 @@ static int pump(Wifi* w) {
     }
     
     int read_ahead = w->rx_next_length != 0;
+    int spec = 0;
 
     if (read_ahead) {
         w->rx_next_length = 0;
     } else if (!(interrupts & SDIO_FRAME_INDICATION)) {
         uint8_t low, high;
-
         if (reg8(w, 1, 0x1001b, 0, &low) != HW_OK ||
-            reg8(w, 1, 0x1001c, 0, &high) != HW_OK)
-            return HW_IO;
-
+            reg8(w, 1, 0x1001c, 0, &high) != HW_OK) return HW_IO;
         if (!low && !high) {
-            dbg_idle++;
-            return 0;
+            uint32_t now = w->bus.time_us(w->bus.context);
+            if (!((awaiting_reply || w->scanning || w->joining) && now - spec_last >= 20000U)) {
+                dbg_idle++;
+                return 0;
+            }
+            spec_last = now;
+            spec = 1;
         }
     }
     if (fifo(w, 0, w->rx, 12) != HW_OK) return HW_IO;
     unsigned int length = le16(w->rx), complement = le16(w->rx + 2);
+    if (spec) {
+        if (!length && !complement) { dbg_zero++; return 0; }
+        if ((length ^ complement) != 0xffffU) return 0;   /* nothing real there */
+        uart_writeText("[DBG] speculative read found a frame the interrupt path missed\n");
+}
 
     uart_writeText("[DBG] SDPCM channel=");
     uart_writeHex(w->rx[5] & 0x0F);
@@ -397,89 +458,60 @@ static int pump(Wifi* w) {
             return reject_frame(w, "invalid control length");
         memcpy(w->control, p + 16, w->control_length);
         w->control_ready = 1;
-    }
-    else if (channel == 1) {
-        enum {
-            BCDC_HEADER_BYTES = 4,
-            ETHERNET_HEADER_BYTES = 14,
-            BRCM_HEADER_BYTES = 10,
-            EVENT_MESSAGE_BYTES = 48
-        };
+    } else if (channel == 1) {
+        enum { ETH_HDR = 14, BRCM_HDR = 10, EVT_MSG = 48 };
+        if (bytes < 4 || (p[0] >> 4) != 2U) return HW_OK;
+        unsigned int eo = 4U + (unsigned int)p[3] * 4U;
+        if (eo > bytes || bytes - eo < ETH_HDR + BRCM_HDR + EVT_MSG) return HW_OK;
 
-        if (bytes < BCDC_HEADER_BYTES + ETHERNET_HEADER_BYTES +
-                    BRCM_HEADER_BYTES + EVENT_MESSAGE_BYTES)
-            return HW_OK;
+        const unsigned char* eth  = p + eo;
+        const unsigned char* brcm = eth + ETH_HDR;
+        const unsigned char* msg  = brcm + BRCM_HDR;
+        const unsigned char* data = msg + EVT_MSG;
+        unsigned int avail = bytes - eo - (ETH_HDR + BRCM_HDR + EVT_MSG);
 
-        const unsigned char* eth = p + BCDC_HEADER_BYTES;
-        const unsigned char* brcm = eth + ETHERNET_HEADER_BYTES;
-        const unsigned char* msg = brcm + BRCM_HEADER_BYTES;
+        if (be16(eth + 12) != 0x886c) return HW_OK;
+        if (be16(brcm) != 0x8001 || brcm[5] != 0x00 || brcm[6] != 0x10 ||
+            brcm[7] != 0x18 || be16(brcm + 8) != 1) return HW_OK;
 
-        if (be16(eth + 12) != 0x886c)
-            return HW_OK;
-
-        if (be16(brcm) != 0x8001 ||
-            brcm[5] != 0x00 ||
-            brcm[6] != 0x10 ||
-            brcm[7] != 0x18 ||
-            be16(brcm + 8) != 1)
-            return HW_OK;
-
-        uint16_t version = be16(msg);
         uint16_t flags = be16(msg + 2);
-        uint32_t event = be32(msg + 4);
-        uint32_t status = be32(msg + 8);
-        uint32_t reason = be32(msg + 12);
-        uint32_t auth_type = be32(msg + 16);
+        uint32_t event = be32(msg + 4), status = be32(msg + 8), reason = be32(msg + 12);
         uint32_t data_length = be32(msg + 20);
+        if (data_length > avail) data_length = avail;
 
-        uart_writeText("[WLAN EVENT] version=");
-        uart_writeHex(version);
-
-        uart_writeText(" event=");
-        uart_writeHex(event);
-
-        uart_writeText(" status=");
-        uart_writeHex(status);
-
-        uart_writeText(" reason=");
-        uart_writeHex(reason);
-
-        uart_writeText(" flags=");
-        uart_writeHex(flags);
-
-        uart_writeText(" auth=");
-        uart_writeHex(auth_type);
-
-        uart_writeText(" data_length=");
-        uart_writeHex(data_length);
-
-        uart_writeText("\n");
-
-        w->last_event = event;
-        w->last_event_status = status;
-        w->last_event_reason = reason;
+        if (event != 69) {
+            uart_writeText("[WLAN EVENT] event="); uart_writeHex(event);
+            uart_writeText(" status="); uart_writeHex(status);
+            uart_writeText(" reason="); uart_writeHex(reason);
+            uart_writeText(" flags="); uart_writeHex(flags); uart_writeText("\n");
+        }
+        w->last_event = event; w->last_event_status = status; w->last_event_reason = reason;
 
         switch (event) {
-        case 0:
-            if (!w->joining) break;
-            if (status == 0) w->associated = 1;
-            else {
-                w->join_error = HW_IO;
-                w->join_missing = (status == 3);
-            }
-            break;
-        case 16:
-            if (flags & 1U) { if (w->joining || w->connected) w->link = 1; }
-            else if (w->associated || w->connected) {
+            case 0:
+                if (!w->joining) break;
+                if (status == 0) w->associated = 1;
+                else { w->join_error = HW_IO; w->join_missing = (status == 3); }
+                break;
+            case 16:
+                if (flags & 1U) { if (w->joining || w->connected) w->link = 1; }
+                else if (w->associated || w->connected) {
+                    w->associated = w->link = w->keyed = w->connected = 0;
+                    if (w->joining) w->join_error = HW_IO;
+                }
+                break;
+            case 5: case 6: case 11: case 12:
+                if (!w->associated && !w->connected) break;
                 w->associated = w->link = w->keyed = w->connected = 0;
                 if (w->joining) w->join_error = HW_IO;
-            }
-            break;
-        case 5: case 6: case 11: case 12:
-            if (!w->associated && !w->connected) break;
-            w->associated = w->link = w->keyed = w->connected = 0;
-            if (w->joining) w->join_error = HW_IO;
-            break;
+                break;
+            case 69:
+                if (status == 8) { escan_partial(w, data, data_length); break; }
+                w->scanning = 0;
+                w->scanned = (status == 0 || w->bss_count > 0);
+                fw_scan_active = 0;
+                break;
+            default: break;
         }
         return HW_OK;
     } else if (channel == 2) {
@@ -616,11 +648,19 @@ static int control(Wifi* w, uint32_t command, int set, const void* input, unsign
     dbg_frames = dbg_ctl = dbg_ctl_id = dbg_ctl_cmd = dbg_events = 0;
     dbg_credit = dbg_idle = dbg_zero = dbg_int = 0;
     uint32_t start = w->bus.time_us(w->bus.context);
+    awaiting_reply = 1;
     while (!w->control_ready) {
         result = pump(w);
+        awaiting_reply = 0;
         if (result < 0) return fail(w, result);
-        if (w->bus.time_us(w->bus.context) - start >= 2500000U) { dbg_timeout(w); return fail(w, HW_TIMEOUT); }
+        if (w->bus.time_us(w->bus.context) - start >= 2500000U) {
+            awaiting_reply = 0;
+            dbg_timeout(w);
+            if (soft_timeout) return HW_TIMEOUT;
+            return fail(w, HW_TIMEOUT);
+        }
     }
+    awaiting_reply = 0;
     if (!w->control_ready) { dbg_timeout(w); return fail(w, HW_TIMEOUT); }
     erase(w->rx, sizeof(w->rx));
     
@@ -988,22 +1028,27 @@ static void join_progress(Wifi* w) {
     if (w->bus.time_us(w->bus.context) - w->join_start >= 30000000U) join_finish(w, HW_TIMEOUT);
 }
 
-static int scan_progress(Wifi* w) {
-    if (w->scanning &&
-        w->bus.time_us(w->bus.context) - w->scan_start >= 15000000U) {
-
-        uart_writeText("[WARN] Firmware scan timed out; no final ESCAN event received\n");
-
-        // Stop waiting locally, the firmware may still be scanning.
-        w->scanning = 0;
-        w->scanned = 0;
-
-        // IMPORTANT: Do not clear fw_scan_active here. firmware scan stopping is not confirmed
-    }
-
-    return HW_OK;
+static int scan_abort(Wifi* w) {
+    unsigned char p[68] = {0};
+    memset(p + 36, 0xff, 6);
+    p[42] = 2;
+    for (unsigned int o = 44; o < 60; o += 4) put32(p + o, 0xffffffffU);
+    put32(p + 60, 1);
+    put16(p + 64, 0xffff);
+    return control(w, 50, 1, p, sizeof(p), NULL, 0, NULL);
 }
 
+static int scan_progress(Wifi* w) {
+    if (w->scanning && w->bus.time_us(w->bus.context) - w->scan_start >= 10000000U) {
+        w->scanning = 0;
+        w->scanned = (w->bss_count > 0);
+        soft_timeout = 1;
+        int r = scan_abort(w);
+        soft_timeout = 0;
+        uart_writeText(r == HW_OK ? "[DBG] scan abort accepted\n" : "[WARN] scan abort not answered\n");
+    }
+    return HW_OK;
+}
 
 int wifi_poll(Wifi* w) {
     int result = enter(w);
@@ -1080,17 +1125,19 @@ int wifi_join_start(Wifi* w, const unsigned char* ssid, unsigned int ssid_bytes,
     uart_writeText("\n");
 
     if (fw_scan_active) {
-        uart_writeText("[WARN] join blocked: firmware scan still active\n");
-
-        w->join_result = HW_BUSY;
-
-        erase(pmk, sizeof(pmk));
-        erase(target, sizeof(target));
-
-        w->busy = 0;
+        soft_timeout = 1; int a = scan_abort(w); soft_timeout = 0;
+        if (a == HW_OK) { quiet(w, 300000U, 3000000U); fw_scan_active = 0; }
+    }
+    if (fw_scan_active) {
+        w->join_result = HW_BUSY; w->busy = 0;
+        erase(pmk, sizeof(pmk)); erase(target, sizeof(target));
         return HW_BUSY;
     }
 
+    if (w->associated || w->link || w->connected) {
+        quiet(w, 300000U, 2000000U);
+    }
+    
     /* Probe: ioctl 86 was answered at boot. If it is not answered now, the firmware
      * stopped answering ioctls; if it is, command 22 is the problem. */
     uart_writeText("[DBG] join probe: sending ioctl 86\n");
@@ -1264,6 +1311,10 @@ int wifi_disconnect(Wifi* w) {
 int wifi_scan_start(Wifi* w) {
     int result = enter(w);
     if (result != HW_OK) return result;
+    if (fw_scan_active) {
+        w->busy = 0;
+        return HW_BUSY;
+    }
     /* brcmf_escan_params_le, version 1: all channels, any BSS type, defaults. */
     unsigned char params[72] = {0};
     put32(params, 1); put16(params + 4, 1); put16(params + 6, 0x1234);

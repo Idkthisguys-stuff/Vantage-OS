@@ -73,6 +73,7 @@ typedef struct {
     uint32_t last_event;
     uint32_t last_event_status;
     uint32_t last_event_reason;
+    uint32_t scan_quiet_until;
 } Wifi;
 
 WifiBus wifi_sdio_bus(Sdio* host);
