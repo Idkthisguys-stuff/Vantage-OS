@@ -330,7 +330,9 @@ static void on_m3(Wpa2* s, Wifi* w, const uint8_t* f, const uint8_t* k, unsigned
     if (wifi_install_key(w, 0, s->ptk + 32, s->aa, 0) != HW_OK ||
         wifi_install_key(w, gtk_id, gtk, NULL, 1) != HW_OK ||
         wifi_set_keyed(w) != HW_OK) {
-        wipe(gtk, 16); fail(s, WPA2_KEY_INSTALL, "key install"); return;
+        wipe(gtk, 16);
+        fail(s, WPA2_KEY_INSTALL, "key install");
+        return;
     }
     wipe(gtk, 16);
     s->state = WPA2_DONE;

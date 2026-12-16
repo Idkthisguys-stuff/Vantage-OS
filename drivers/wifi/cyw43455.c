@@ -57,6 +57,9 @@ static int fail(Wifi* w, int result) {
     uart_writeText(" rx="); uart_writeHex(w->rx_sequence);
     uart_writeText("\n");
 
+    fw_scan_active = 0;
+    w->scanning = 0;
+    w->scanned = 0;
     w->state = -1; w->error = result; w->link = w->keyed = w->connected = 0;
     erase(w->tx, sizeof(w->tx)); erase(w->control, sizeof(w->control));
     erase(w->rx, sizeof(w->rx)); erase(w->nvram, sizeof(w->nvram));
@@ -480,7 +483,74 @@ static int pump(Wifi* w) {
             w->associated = w->link = w->keyed = w->connected = 0;
             if (w->joining) w->join_error = HW_IO;
             break;
+        case 46:
+            const unsigned char* escan = msg + EVENT_MESSAGE_BYTES;
+            unsigned int escan_avail =
+                bytes > (unsigned int)((escan - p)) ? (unsigned int)(bytes - (size_t)(escan - p)) : 0U;
+
+            if (escan_avail >= 16U) {
+                unsigned int n_bss = le32(escan + 12);
+                const unsigned char* cur = escan + 16;
+                const unsigned char* end = escan + escan_avail;
+
+                for (unsigned int b = 0; b < n_bss && cur + 4U <= end; b++) {
+                    unsigned int bss_len = le32(cur);
+                    if (bss_len < 16U || cur + bss_len > end) break;
+                    cur += (bss_len + 3U) & ~3U;
+                }
+            }
+
+            if (status == 0 || status != 8) {
+                w->scanning = 0;
+                w->scanned = (status == 0);
+                fw_scan_active = 0;
+            }
+            break;
+
+        case 69: {
+            const unsigned char* escan = msg + EVENT_MESSAGE_BYTES;
+            size_t hdr_off = (size_t)(escan - p);
+            unsigned int escan_avail = bytes > hdr_off ? (unsigned int)(bytes - hdr_off) : 0U;
+
+            if (escan_avail >= 16U) {
+                unsigned int n_bss = le32(escan + 12);
+                const unsigned char* cur = escan + 16;
+                const unsigned char* end = escan + escan_avail;
+
+                for (unsigned int b = 0; b < n_bss && cur + 4U <= end; b++) {
+                    unsigned int bss_len = le32(cur);
+                    if (bss_len < 68U || cur + bss_len > end) break;
+
+                    if (w->bss_count < WIFI_MAX_BSS) {
+                        WifiBss* out = &w->bss[w->bss_count];
+                        memset(out, 0, sizeof(*out));
+                        out->rssi = (int32_t)(int16_t)le16(cur + 22);
+                        out->channel = cur[24];
+
+                        uint8_t ssid_len = cur[32];
+                        if (ssid_len > 32U) ssid_len = 32U;
+                        if (36U + ssid_len <= bss_len) {
+                            out->ssid_bytes = ssid_len;
+                            memcpy(out->ssid, cur + 36, ssid_len);
+                        }
+
+                        uint16_t cap = le16(cur + 100);
+                        out->security = (cap & (1U << 4)) ? WIFI_WPA2 : WIFI_OPEN;
+                        w->bss_count++;
+                    }
+
+                    cur += (bss_len + 3U) & ~3U;
+                }
+            }
+
+            if (status != 8U) {
+                w->scanning = 0;
+                w->scanned = (status == 0U && w->bss_count > 0) ? 1 : 0;
+                fw_scan_active = 0;
+            }
+            break;
         }
+    }
         return HW_OK;
     } else if (channel == 2) {
         if (bytes < 4)
@@ -991,19 +1061,13 @@ static void join_progress(Wifi* w) {
 static int scan_progress(Wifi* w) {
     if (w->scanning &&
         w->bus.time_us(w->bus.context) - w->scan_start >= 15000000U) {
-
-        uart_writeText("[WARN] Firmware scan timed out; no final ESCAN event received\n");
-
-        // Stop waiting locally, the firmware may still be scanning.
+        uart_writeText("[WARN] Firmware scan timed out; releasing scan lock\n");
         w->scanning = 0;
-        w->scanned = 0;
-
-        // IMPORTANT: Do not clear fw_scan_active here. firmware scan stopping is not confirmed
+        w->scanned = (w->bss_count > 0) ? 1 : 0;
+        fw_scan_active = 0;
     }
-
     return HW_OK;
 }
-
 
 int wifi_poll(Wifi* w) {
     int result = enter(w);
@@ -1090,6 +1154,15 @@ int wifi_join_start(Wifi* w, const unsigned char* ssid, unsigned int ssid_bytes,
         w->busy = 0;
         return HW_BUSY;
     }
+
+    unsigned char abort_escan[72] = {0};
+    put32(abort_escan, 1);
+    put16(abort_escan + 4, 1);
+    put16(abort_escan + 6, 0xffffU);
+    memset(abort_escan + 44, 0xff, 6);
+    abort_escan[50] = 2;
+    for (unsigned int offset = 52; offset < 68; offset += 4) put32(abort_escan + offset, 0xffffffffU);
+    (void)variable(w, "escan", 1, abort_escan, sizeof(abort_escan), NULL, 0, NULL);    
 
     /* Probe: ioctl 86 was answered at boot. If it is not answered now, the firmware
      * stopped answering ioctls; if it is, command 22 is the problem. */
@@ -1255,6 +1328,8 @@ int wifi_disconnect(Wifi* w) {
     int result = enter(w);
     if (result != HW_OK) return result;
     result = disassociate(w);
+    fw_scan_active = 0;
+    w->scanning = 0; w->scanned = 0;
     w->joining = 0; w->join_result = HW_OFF; w->join_missing = 0;
     erase(w->join_ssid, sizeof(w->join_ssid));
     w->link = w->keyed = w->connected = 0; w->rx_count = w->rx_head = 0; w->busy = 0;
