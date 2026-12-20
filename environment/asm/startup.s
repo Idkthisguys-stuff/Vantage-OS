@@ -3,10 +3,19 @@
 .global _start_env
 
 _start_env:
-    msr sp_el0, x1
-    msr elr_el1, x0
-    mov x2, #0
-    msr spsr_el1, x2
-    isb
-    eret
+    ldr x0 = __bss_start
+    ldr x1 = __bss_end
+
+1:
+    cmp x0, x1
+    b.hs 2f
+    str xzr, [x0], #8
+    b 1b
+
+2:
     bl main
+
+3:
+    wfe
+    b 3b
+    
