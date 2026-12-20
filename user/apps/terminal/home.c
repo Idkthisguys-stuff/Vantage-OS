@@ -241,7 +241,7 @@ static void draw_controls(void) {
 static void draw_files(void) {
     text(7, "Files", TEXT);
     text(9, "Device storage", MUTED);
-    FileDirectoryLong request = { .operation = DIRECTORY_LIST, .path = "/ram" };
+    FileDirectoryLong request = { .operation = DIRECTORY_LIST, .path = "/" };
     int result = 0;
     uint32_t shown = 0;
     uint32_t first = file_page * FILE_ROWS;

@@ -97,14 +97,6 @@ endif
 # The terminal is a separate EL0 program: linked on its own at user addresses
 # and embedded into the kernel as a flat image, never linked against it.
 USER_SOURCES := \
-    user/apps/terminal/app.c \
-    user/apps/terminal/home.c \
-    user/apps/terminal/net_cmd.c \
-    user/apps/terminal/net_get.c \
-    user/apps/terminal/net_profiles.c \
-    user/apps/terminal/net_tools.c \
-    user/apps/terminal/terminal.c \
-    user/apps/terminal/keyboard.c \
     user/lib/tls.c \
     user/lib/user_lib.c
 USER_ASM_SOURCES := \
