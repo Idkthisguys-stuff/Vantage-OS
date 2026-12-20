@@ -3,8 +3,8 @@
 .global _start_env
 
 _start_env:
-    ldr x0 =__bss_start
-    ldr x1 =__bss_end
+    ldr x0, =__bss_start
+    ldr x1, =__bss_end
 
 1:
     cmp x0, x1
