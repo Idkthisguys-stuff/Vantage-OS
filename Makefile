@@ -110,16 +110,6 @@ $(BUILD_DIR)/user/tls_trust.o: $(or $(strip $(TLS_TRUST_C)),$(TLS_TRUST_NONE))
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@
 
-# An undefined symbol here means the program reached for a kernel service.
-$(BUILD_DIR)/user/terminal.elf: $(USER_OBJECTS) user/program.ld
-	$(LD) -T user/program.ld $(USER_OBJECTS) -o $@
-
-$(BUILD_DIR)/user/terminal.bin: $(BUILD_DIR)/user/terminal.elf
-	$(OBJCOPY) -O binary $< $@
-
-$(BUILD_DIR)/kernel/boot/terminal_image.o: $(BUILD_DIR)/user/terminal.bin
-$(BUILD_DIR)/kernel/boot/terminal_image.o: CFLAGS += -Wa,-I$(BUILD_DIR)/user
-
 $(BUILD_DIR)/%.o: %.c
 	@mkdir -p $(dir $@)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -c $< -o $@

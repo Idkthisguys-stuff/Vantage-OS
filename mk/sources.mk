@@ -97,8 +97,7 @@ endif
 # The terminal is a separate EL0 program: linked on its own at user addresses
 # and embedded into the kernel as a flat image, never linked against it.
 USER_SOURCES := \
-    user/lib/tls.c \
-    user/lib/user_lib.c
+    user/lib/tls.c
 USER_ASM_SOURCES := \
     user/lib/start.s
 # The TLS client's trust anchors when no CA bundle is supplied (TLS_TRUST_C),
@@ -173,4 +172,4 @@ BEARSSL_SOURCES := \
 C_SOURCES := $(sort $(ARCH_C_SOURCES) $(MEMORY_SOURCES) $(FILESYSTEM_SOURCES) \
     $(NETWORK_SOURCES) $(SCHEDULER_SOURCES) $(UI_SOURCES) $(DRIVER_SOURCES) $(PLATFORM_SOURCES) \
     kernel/boot/main.c kernel/fs/usb_media.c kernel/syscall/dispatch.c kernel/syscall/events.c lib/memory.c)
-S_SOURCES := $(ARCH_ASM_SOURCES) kernel/boot/terminal_image.s
+S_SOURCES := $(ARCH_ASM_SOURCES)
