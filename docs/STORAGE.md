@@ -253,7 +253,7 @@ DTB, ELF and fixup blobs match commit `ab5c7f86283ceb58b7adb269cae1d16092a31bf6`
 You can replace CA as the 2 letters in your country. (CA is Canada)
 
 ```sh
-python3 tools/build.py --build-dir out --wifi-country CA --radio-diagnostics 1 --storage-validation 1 --sd-base-clock-hz 200000000 --storage-partition 1  --image --firmware-dir firmware
+python3 tools/build.py --build-dir out --wifi-country CA --radio-diagnostics 1 --storage-validation 1 --sd-base-clock-hz 200000000 --storage-partition 1  --image --firmware-dir firmware --desktop-elf desktop/build/desktop.elf
 ```
 
 The build requires Python 3 as well as the GNU AArch64 toolchain. Build option

@@ -55,6 +55,7 @@ def parser():
     p.add_argument('--wifi-regrev', type=int, help='regulatory revision for the Wi-Fi country (default -1)')
     p.add_argument('--tls-trust-c', help='TLS trust anchor C file from tools/fetch_ca.py, or none (or set '
                                          'TLS_TRUST_C; default: download and convert the pinned Mozilla CA bundle)')
+    p.add_argument('--desktop-elf', default='desktop/build/desktop.elf', help='path to desktop.elf injected into the storage partition when --image is set')
     return p
 
 
@@ -222,8 +223,27 @@ def main(argv=None):
     trust = a.tls_trust_c if a.tls_trust_c is not None else env.get('TLS_TRUST_C')
     print('TLS trust anchors: ' + ('supplied' if trust else 'none; HTTPS connections will fail with TLS_NO_TRUST'),
           flush=True)
+
+    desktop_elf = None
+    if a.image:
+        firmware_dir = (ROOT / Path(a.firmware_dir or 'out/pi4-firmware').expanduser()).resolve()
+        check_image(p, firmware_dir, env['PATH'])
+        desktop_elf = (ROOT / Path(a.desktop_elf).expanduser()).resolve()
+        if not desktop_elf.is_file():
+            p.error(f'desktop ELF not found: {desktop_elf}; build desktop first')
+        cmd += ['FIRMWARE_DIR=' + firmware_dir.as_posix(), 'partition']
     run(cmd, env)
     if a.image:
+        part_idx = a.storage_partition if a.storage_partition is not None else 1
+        inject_cmd = [
+            sys.executable,
+            str(ROOT / 'tools' / 'storage_image.py'),
+            'inject',
+            '--image', str(ROOT / 'card-copy.img'),
+            '--partition', str(part_idx),
+            '--file', 'bin', str(desktop_elf),
+        ]
+        run(inject_cmd, env)
         print('Card image: card-copy.img', flush=True)
 
 

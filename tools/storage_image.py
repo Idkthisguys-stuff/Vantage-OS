@@ -198,7 +198,8 @@ def write_image(f, version, count, snapshots=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('create', 'format', 'inspect', 'migrate'))
+    parser.add_argument('command', choices=('create', 'format', 'inspect', 'migrate', 'inject'))
+    parser.add_argument('--file', nargs=2, metavar=('NAME', 'PATH'))
     parser.add_argument('--image', type=Path, required=True)
     parser.add_argument('--partition', type=int, default=0)
     parser.add_argument('--confirm-format', action='store_true')
@@ -217,6 +218,24 @@ def main():
         with regular_file(args.image, 'xb') as f:
             count = args.sectors if args.sectors is not None else (v3.DEFAULT_SECTORS if args.version == 3 else MIN_SECTORS)
             write_image(f, args.version, count)
+    elif args.command == 'inject':
+        if not args.file:
+            parser.error('inject requires --file NAME PATH')
+        name, src_path = args.file
+        data = Path(src_path).read_bytes()
+        nodes = [(name.encode('ascii'), 1, 0, data)]
+        with regular_file(args.image, 'r+b') as f:
+            size = os.fstat(f.fileno()).st_size
+            if size % SECTOR:
+                raise ValueError('Image size is not a multiple of 512 bytes')
+            first, count = partition(f.read(SECTOR), size // SECTOR, args.partition)
+            stride = count // 2
+            for bank in range(2):
+                snap = v3.encode_bank(bank, bank + 1, first, count, nodes)
+                f.seek((first + bank * stride) * SECTOR)
+                f.write(snap)
+            f.flush()
+            os.fsync(f.fileno())
     else:
         if args.command == 'format' and not args.confirm_format:
             parser.error('format requires --confirm-format and destroys the selected volume')
