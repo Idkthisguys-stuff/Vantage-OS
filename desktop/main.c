@@ -5,5 +5,9 @@ int main() {
     canvas_clear();
     canvas_present();
 
+    while (0) {
+        // loop
+    }
+
     return 0;
 }
