@@ -1,3 +1,4 @@
+#include "vantage/abi/files.h"
 #include <vantage/kernel/window_manager.h>
 #include <vantage/arch/mmu.h>
 #include <vantage/arch/irq.h>
@@ -8,6 +9,35 @@
 #include <vantage/platform/pi4/storage.h>
 #include <vantage/platform/pi4/io.h>
 #include <vantage/platform/pi4/drivers.h>
+#include <vantage/kernel/files.h>
+
+#define KERNEL_FILE_OWNER 1ULL
+#define DESKTOP_BIN_PATH  "/ram/bin"
+#define DESKTOP_BUF_BYTES (1024U * 1024U)
+
+static unsigned char desktop_raw[DESKTOP_BUF_BYTES] __attribute__((aligned(16)));
+
+static int read_desktop_bin(const char* path, unsigned char* dst, size_t cap, size_t* out_len) {
+    int64_t h = files_open(KERNEL_FILE_OWNER, path, FILE_READ);
+    if (h < 0) return -1;
+
+    size_t total = 0;
+    while (total < cap) {
+        uint32_t want = (uint32_t)((cap - total) < FILE_IO_MAX ? (cap - total) : FILE_IO_MAX);
+        int n = files_read(KERNEL_FILE_OWNER, (uint64_t)h, dst + total, want);
+        if (n < 0) {
+            files_close(KERNEL_FILE_OWNER, (uint64_t)h);
+            return -1;
+        }
+        if (n == 0) break;
+        total += (size_t)n;
+    }
+
+    files_close(KERNEL_FILE_OWNER, (uint64_t)h);
+    if (total == cap) return 1;
+    *out_len = total;
+    return 0;
+}
 
 #if (SD_BASE_CLOCK_HZ != 0 && (SD_BASE_CLOCK_HZ < 400000 || SD_BASE_CLOCK_HZ > 818400000)) || STORAGE_PARTITION > 3 || STORAGE_PARTITION < -1
 #error Invalid storage clock or primary partition
@@ -83,20 +113,22 @@ void main(uintptr_t dtb) {
 
     uart_writeText("\n[OK] Vantage booted!...\n");
 
-    /* Pinned to core 0, which owns the display, input and file services. */
-    /*uart_writeText("[DEBUG] Creating user process...\n");
-    ProcessId app = process_create(terminal_image, (size_t)(terminal_image_end - terminal_image), TASK_CORE0);
-    if (!app) {
-        uart_writeText("[ERR] process_create rejected terminal_image binary!\n");
+    size_t bin_len = 0;
+    if (read_desktop_bin(DESKTOP_BIN_PATH, desktop_raw, sizeof(desktop_raw), &bin_len) != 0) {
+        mm_halt("[ERR] Failed to read /ram/bin\n");
     }
-    uart_writeText(app ? "[DEBUG] Process created, entering task_run\n" : "[ERR] process_create returned 0\n");
-    int run_res = task_run_with_service(event_service, EVENT_SERVICE_US);
-    uart_writeText("[DEBUG] task_run returned\n");
-    if (!app || run_res != TASK_OK || process_reap(app, NULL) != TASK_OK)
-        mm_halt("[ERR] Application scheduling failed; boot halted\n");
-    uart_writeText("[INFO] Application process exited\n");*/
 
-    // TODO: Instead of terminal, make it so that desktop.elf is the user process.
+    uart_writeText("[DEBUG] Creating desktop process...\n");
+    ProcessId app = process_create(desktop_raw, bin_len, TASK_CORE0);
+    if (!app) {
+        mm_halt("[ERR] process_create rejected /ram/bin\n");
+    }
+
+    int run_res = task_run_with_service(event_service, EVENT_SERVICE_US);
+    if (run_res != TASK_OK || process_reap(app, NULL) != TASK_OK) {
+        mm_halt("[ERR] Desktop scheduling/reap failed\n");
+    }
+    uart_writeText("[INFO] Desktop process exited\n");
 
     for (;;) __asm__ volatile("wfe");
 }

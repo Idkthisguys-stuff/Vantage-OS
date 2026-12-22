@@ -14,6 +14,9 @@ _start_env:
 
 2:
     bl main
+    mov x0, #0
+    mov x8, #18
+    svc #0
 
 3:
     wfe

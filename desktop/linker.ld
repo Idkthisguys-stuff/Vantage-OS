@@ -1,16 +1,18 @@
 ENTRY(_start_env)
 
 SECTIONS {
-    . = 0x00400000;
+    . = 0x10000040;
 
     .text : {
         *(.text*)
     }
 
+    . = ALIGN(4096);
     .rodata : {
         *(.rodata*)
     }
 
+    . = ALIGN(4096);
     .data : {
         *(.data*)
     }

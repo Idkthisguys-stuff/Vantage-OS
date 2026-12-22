@@ -6,6 +6,14 @@
 #include <vantage/kernel/parallel_port.h>
 #include <vantage/kernel/user_access.h>
 
+#define ELF_MAGIC 0x464c457fU
+#define ELFCLASS64 2U
+#define ELFDATA2LSB 1U
+#define EM_AARCH64 183U
+#define PT_LOAD 1U
+#define PF_X 1U
+#define PF_W 2U
+
 #define ID_BITS 6U
 #define ID_MASK 63U
 /* Keeps process IDs apart from task IDs where both name a resource owner. */
@@ -14,6 +22,35 @@
 #define ASID_LIMIT 255U
 #define STACK_SPAN 0x10000ULL
 #define ACCESS_LIMIT 4096U
+
+typedef struct __attribute__((packed)) {
+    uint8_t e_ident[16];
+    uint16_t e_type;
+    uint16_t e_machine;
+    uint32_t e_version;
+    uint64_t e_entry;
+    uint64_t e_phoff;
+    uint64_t e_shoff;
+    uint32_t e_flags;
+    uint16_t e_ehsize;
+    uint16_t e_phentsize;
+    uint16_t e_phnum;
+    uint16_t e_shentsize;
+    uint16_t e_shnum;
+    uint16_t e_shstrndx;
+} Elf64_Ehdr;
+
+typedef struct __attribute__((packed)) {
+    uint32_t p_type;
+    uint32_t p_flags;
+    uint64_t p_offset;
+    uint64_t p_vaddr;
+    uint64_t p_paddr;
+    uint64_t p_filesz;
+    uint64_t p_memsz;
+    uint64_t p_align;
+} Elf64_Phdr;
+
 
 typedef char process_ids_must_fit[(PROCESS_LIMIT < ID_MASK) ? 1 : -1];
 typedef char every_process_gets_an_asid[(PROCESS_LIMIT < ASID_LIMIT) ? 1 : -1];
@@ -25,6 +62,89 @@ static Process processes[PROCESS_LIMIT];
  * next-fit cursor may wrap and hand it out again. Scheduler lock. */
 static unsigned char asid_used[ASID_LIMIT + 1U];
 static uint32_t asid_cursor;
+
+static uint8_t elf_stage_buf[PROCESS_IMAGE_LIMIT] __attribute__((aligned(16)));
+
+static uint64_t align_up_u64(uint64_t val, uint64_t align) {
+    return (val + align - 1U) & ~(align - 1U);
+}
+
+static int is_elf64_aarch64(const uint8_t* buf, size_t len) {
+    if (!buf || len < sizeof(Elf64_Ehdr)) return 0;
+    const Elf64_Ehdr* eh = (const Elf64_Ehdr*)buf;
+    return *(const uint32_t*)eh->e_ident == ELF_MAGIC && eh->e_ident[4] == ELFCLASS64 && eh->e_ident[5] == ELFDATA2LSB && eh->e_machine == EM_AARCH64 && eh->e_phentsize == sizeof(Elf64_Phdr) && eh->e_phoff <= len && (size_t)eh->e_phnum * sizeof(Elf64_Phdr) <= len - eh->e_phoff;
+}
+
+int elf64_to_process_image(const uint8_t* elf, size_t elf_len, uint8_t* out, size_t out_cap, size_t* out_bytes) {
+    if (!is_elf64_aarch64(elf, elf_len) || !out || !out_bytes) return 0;
+
+    const Elf64_Ehdr* eh = (const Elf64_Ehdr*)elf;
+    const Elf64_Phdr* ph = (const Elf64_Phdr*)(elf + eh->e_phoff);
+    uint64_t text_raw = 0, rodata_raw = 0, data_raw = 0, bss_raw = 0;
+
+    for (uint16_t i = 0; i < eh->e_phnum; i++) {
+        if (ph[i].p_type != PT_LOAD) continue;
+        if (ph[i].p_offset > elf_len || ph[i].p_filesz > elf_len - ph[i].p_offset || ph[i].p_memsz < ph[i].p_filesz) {
+            return 0;
+        }
+        if (ph[i].p_flags & PF_X) {
+            text_raw += ph[i].p_filesz;
+        } else if (ph[i].p_flags & PF_W) {
+            data_raw += ph[i].p_filesz;
+            bss_raw  += ph[i].p_memsz - ph[i].p_filesz;
+        } else {
+            rodata_raw += ph[i].p_filesz;
+        }
+    }
+
+    uint64_t text_bytes = align_up_u64((uint64_t)sizeof(ProcessImage) + text_raw, USER_PAGE_BYTES);
+    uint64_t rodata_bytes = align_up_u64(rodata_raw, USER_PAGE_BYTES);
+    uint64_t data_bytes = data_raw;
+    uint64_t total = text_bytes + rodata_bytes + data_bytes;
+
+    if (!text_raw || total > out_cap || total < text_bytes || text_bytes > PROCESS_IMAGE_LIMIT || rodata_bytes > PROCESS_IMAGE_LIMIT || data_bytes > PROCESS_IMAGE_LIMIT || bss_raw > PROCESS_IMAGE_LIMIT) {
+        return 0;
+    }
+
+    memset(out, 0, (size_t)total);
+
+    uint8_t* p_text = out + sizeof(ProcessImage);
+    uint8_t* p_rodata = out + text_bytes;
+    uint8_t* p_data = out + text_bytes + rodata_bytes;
+    size_t o_text = 0, o_rodata = 0, o_data = 0;
+
+    for (uint16_t i = 0; i < eh->e_phnum; i++) {
+        if (ph[i].p_type != PT_LOAD || !ph[i].p_filesz) continue;
+        const uint8_t* src = elf + ph[i].p_offset;
+        size_t sz = (size_t)ph[i].p_filesz;
+        if (ph[i].p_flags & PF_X) {
+            memcpy(p_text + o_text, src, sz);
+            o_text += sz;
+        } else if (ph[i].p_flags & PF_W) {
+            memcpy(p_data + o_data, src, sz);
+            o_data += sz;
+        } else {
+            memcpy(p_rodata + o_rodata, src, sz);
+            o_rodata += sz;
+        }
+    }
+
+    uint64_t entry = eh->e_entry;
+    if (entry < 0x10000000ULL) {
+        entry = USER_BASE + sizeof(ProcessImage) + entry;
+    }
+
+    ProcessImage* hdr = (ProcessImage*)out;
+    hdr->magic = PROCESS_IMAGE_MAGIC;
+    hdr->entry = entry;
+    hdr->text_bytes = text_bytes;
+    hdr->rodata_bytes = rodata_bytes;
+    hdr->data_bytes = data_bytes;
+    hdr->bss_bytes = bss_raw;
+
+    *out_bytes = (size_t)total;
+    return 1;
+}
 
 static uint32_t asid_take(void) {
     for (unsigned int tried = 0; tried < ASID_LIMIT; tried++) {
@@ -124,6 +244,14 @@ static void discard(Process* process) {
 }
 
 ProcessId process_create(const void* image, size_t bytes, uint32_t affinity) {
+    size_t converted_bytes = 0;
+    if (is_elf64_aarch64((const uint8_t*)image, bytes)) {
+        if (!elf64_to_process_image((const uint8_t*)image, bytes, elf_stage_buf, sizeof(elf_stage_buf), &converted_bytes)) {
+            return 0;
+        }
+        image = elf_stage_buf;
+        bytes = converted_bytes;
+    }
     const ProcessImage* header = image;
     if (!coordinator() || !image || ((uintptr_t)image & 7U) ||
         !image_valid(header, bytes)) return 0;
