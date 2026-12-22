@@ -19,3 +19,7 @@ void canvas_clear(void) {
 void canvas_present(void) {
     sys_call(SYS_CANVAS_PRESENT, 0);
 }
+
+void wait_frame() {
+    sys_call(SYS_FRAME_WAIT, 0);
+}

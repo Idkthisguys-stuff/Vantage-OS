@@ -28,3 +28,4 @@ enum {
 void canvas_set_color(uint32_t color);
 void canvas_clear(void);
 void canvas_present(void);
+void wait_frame(void);
