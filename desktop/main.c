@@ -1,12 +1,10 @@
 #include "syscall/syscall.h"
 
 int main() {
-    canvas_set_color(0x000b0f14);
-    canvas_clear();
-    canvas_present();
-
-    while (0) {
-        // loop
+    while (1) {
+        canvas_set_color(0x000078D7 );
+        canvas_clear();
+        canvas_present();
     }
 
     return 0;

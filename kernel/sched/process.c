@@ -5,6 +5,7 @@
 #include <vantage/kernel/net.h>
 #include <vantage/kernel/parallel_port.h>
 #include <vantage/kernel/user_access.h>
+#include <vantage/platform/pi4/io.h>
 
 #define ELF_MAGIC 0x464c457fU
 #define ELFCLASS64 2U
@@ -80,67 +81,56 @@ int elf64_to_process_image(const uint8_t* elf, size_t elf_len, uint8_t* out, siz
 
     const Elf64_Ehdr* eh = (const Elf64_Ehdr*)elf;
     const Elf64_Phdr* ph = (const Elf64_Phdr*)(elf + eh->e_phoff);
-    uint64_t text_raw = 0, rodata_raw = 0, data_raw = 0, bss_raw = 0;
+    uint64_t text_end = 0, ro_end = 0, file_end = 0, mem_end = 0;
 
     for (uint16_t i = 0; i < eh->e_phnum; i++) {
-        if (ph[i].p_type != PT_LOAD) continue;
-        if (ph[i].p_offset > elf_len || ph[i].p_filesz > elf_len - ph[i].p_offset || ph[i].p_memsz < ph[i].p_filesz) {
-            return 0;
-        }
+        if (ph[i].p_type != PT_LOAD || !ph[i].p_memsz) continue;
+        uint64_t at = ph[i].p_vaddr - USER_BASE;
+        if (ph[i].p_offset > elf_len || ph[i].p_filesz > elf_len - ph[i].p_offset ||
+            ph[i].p_memsz < ph[i].p_filesz || ph[i].p_vaddr < USER_BASE + sizeof(ProcessImage) ||
+            at > PROCESS_IMAGE_LIMIT || ph[i].p_memsz > PROCESS_IMAGE_LIMIT ||
+            ((ph[i].p_flags & PF_X) && (ph[i].p_flags & PF_W))) return 0;
         if (ph[i].p_flags & PF_X) {
-            text_raw += ph[i].p_filesz;
+            if (at + ph[i].p_memsz > text_end) text_end = at + ph[i].p_memsz;
         } else if (ph[i].p_flags & PF_W) {
-            data_raw += ph[i].p_filesz;
-            bss_raw  += ph[i].p_memsz - ph[i].p_filesz;
+            if (at + ph[i].p_filesz > file_end) file_end = at + ph[i].p_filesz;
+            if (at + ph[i].p_memsz > mem_end) mem_end = at + ph[i].p_memsz;
         } else {
-            rodata_raw += ph[i].p_filesz;
+            if (at + ph[i].p_memsz > ro_end) ro_end = at + ph[i].p_memsz;
         }
     }
+    if (!text_end) return 0;
 
-    uint64_t text_bytes = align_up_u64((uint64_t)sizeof(ProcessImage) + text_raw, USER_PAGE_BYTES);
-    uint64_t rodata_bytes = align_up_u64(rodata_raw, USER_PAGE_BYTES);
-    uint64_t data_bytes = data_raw;
-    uint64_t total = text_bytes + rodata_bytes + data_bytes;
-
-    if (!text_raw || total > out_cap || total < text_bytes || text_bytes > PROCESS_IMAGE_LIMIT || rodata_bytes > PROCESS_IMAGE_LIMIT || data_bytes > PROCESS_IMAGE_LIMIT || bss_raw > PROCESS_IMAGE_LIMIT) {
-        return 0;
-    }
+    uint64_t text_bytes = align_up_u64(text_end, USER_PAGE_BYTES);
+    uint64_t data_at = ro_end > text_bytes ? align_up_u64(ro_end, USER_PAGE_BYTES) : text_bytes;
+    uint64_t data_bytes = file_end > data_at ? file_end - data_at : 0;
+    uint64_t bss_bytes = mem_end > data_at + data_bytes ? mem_end - data_at - data_bytes : 0;
+    uint64_t total = data_at + data_bytes;
+    if (total > out_cap) return 0;
 
     memset(out, 0, (size_t)total);
 
-    uint8_t* p_text = out + sizeof(ProcessImage);
-    uint8_t* p_rodata = out + text_bytes;
-    uint8_t* p_data = out + text_bytes + rodata_bytes;
-    size_t o_text = 0, o_rodata = 0, o_data = 0;
-
     for (uint16_t i = 0; i < eh->e_phnum; i++) {
-        if (ph[i].p_type != PT_LOAD || !ph[i].p_filesz) continue;
-        const uint8_t* src = elf + ph[i].p_offset;
-        size_t sz = (size_t)ph[i].p_filesz;
-        if (ph[i].p_flags & PF_X) {
-            memcpy(p_text + o_text, src, sz);
-            o_text += sz;
-        } else if (ph[i].p_flags & PF_W) {
-            memcpy(p_data + o_data, src, sz);
-            o_data += sz;
-        } else {
-            memcpy(p_rodata + o_rodata, src, sz);
-            o_rodata += sz;
+        if (ph[i].p_type != PT_LOAD || !ph[i].p_memsz) continue;
+        uint64_t at = ph[i].p_vaddr - USER_BASE;
+        if (!(ph[i].p_flags & PF_X)) {
+            if (ph[i].p_flags & PF_W) {
+                if (at < data_at) return 0; 
+            }
+            else if (at < text_bytes) return 0;
         }
-    }
-
-    uint64_t entry = eh->e_entry;
-    if (entry < 0x10000000ULL) {
-        entry = USER_BASE + sizeof(ProcessImage) + entry;
+        if (ph[i].p_filesz) {
+            memcpy(out + at, elf + ph[i].p_offset, (size_t)ph[i].p_filesz);
+        }
     }
 
     ProcessImage* hdr = (ProcessImage*)out;
     hdr->magic = PROCESS_IMAGE_MAGIC;
-    hdr->entry = entry;
+    hdr->entry = eh->e_entry;
     hdr->text_bytes = text_bytes;
-    hdr->rodata_bytes = rodata_bytes;
+    hdr->rodata_bytes = data_at - text_bytes;
     hdr->data_bytes = data_bytes;
-    hdr->bss_bytes = bss_raw;
+    hdr->bss_bytes = bss_bytes;
 
     *out_bytes = (size_t)total;
     return 1;
@@ -247,14 +237,18 @@ ProcessId process_create(const void* image, size_t bytes, uint32_t affinity) {
     size_t converted_bytes = 0;
     if (is_elf64_aarch64((const uint8_t*)image, bytes)) {
         if (!elf64_to_process_image((const uint8_t*)image, bytes, elf_stage_buf, sizeof(elf_stage_buf), &converted_bytes)) {
+            uart_writeText("[ERR] process: ELF conversion failed\n");
             return 0;
         }
         image = elf_stage_buf;
         bytes = converted_bytes;
     }
     const ProcessImage* header = image;
-    if (!coordinator() || !image || ((uintptr_t)image & 7U) ||
-        !image_valid(header, bytes)) return 0;
+    if (!coordinator()) { uart_writeText("[ERR] process: not core 0 boot/kernel context\n"); return 0; }
+    if (!image || ((uintptr_t)image & 7U) || !image_valid(header, bytes)) {
+        uart_writeText("[ERR] process: not an ELF/image, or header invalid\n");
+        return 0;
+    }
     Process* process = NULL;
     sched_lock();
     for (unsigned int i = 0; i < PROCESS_LIMIT && !process; i++) {
@@ -271,12 +265,16 @@ ProcessId process_create(const void* image, size_t bytes, uint32_t affinity) {
         process->asid = asid;
     }
     sched_unlock();
-    if (!process) return 0;
+    if (!process) {
+        uart_writeText("[ERR] process: no free slot or ASID\n");
+        return 0;
+    }
     if (!space_create(&process->space, mmu_kernel_level1())) {
         sched_lock();
         asid_used[process->asid] = 0;
         process->state = PROCESS_FREE;
         sched_unlock();
+        uart_writeText("[ERR] process: space_create failed\n");
         return 0;
     }
     if (load(process, header)) {
@@ -285,9 +283,12 @@ ProcessId process_create(const void* image, size_t bytes, uint32_t affinity) {
         process->state = PROCESS_LIVE;
         sched_unlock();
         if (add_thread(process, header->entry, 0, affinity)) return process->id;
+        uart_writeText("[ERR] process: first thread failed (stack map or spawn)\n");
         sched_lock();
         process->state = PROCESS_CHANGING;
         sched_unlock();
+    } else {
+        uart_writeText("[ERR] process: mapping/loading segments failed\n");
     }
     discard(process);
     return 0;
