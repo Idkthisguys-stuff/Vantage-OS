@@ -9,6 +9,26 @@ struct circle_args {
     int r;
 };
 
+struct rect_args {
+    int x;
+    int y;
+    int w;
+    int h;
+};
+
+struct rounded_rect_args {
+    int x;
+    int y;
+    int w;
+    int h;
+    int r;
+};
+
+struct canvas_init_args {
+    uint32_t w;
+    uint32_t h;
+};
+
 /* Bounded pixel-coordinate UI primitive; label is inline, not a user pointer. */
 typedef struct {
     uint32_t x, y, width, height, radius;

@@ -1,3 +1,4 @@
+#include "vantage/abi/graphics.h"
 #include <vantage/abi/syscall.h>
 #include <vantage/abi/bluetooth.h>
 #include <vantage/abi/console.h>
@@ -185,6 +186,21 @@ uint64_t handle_sys_call(uint64_t syscall_id, uint64_t arg0) {
         return canvas_button(&button);
     }
     else if (syscall_id == SYS_TIME_US) return time_us();
+    else if (syscall_id == SYS_CANVAS_FILL_RECT) {
+        struct rect_args args;
+        if (!fetch(&args, arg0, sizeof(args), sizeof(uint32_t))) return 0;
+        canvas_fill_rect(args.x, args.y, args.w, args.h);
+    }
+    else if (syscall_id == SYS_CANVAS_FILL_ROUND_RECT) {
+        struct rounded_rect_args args;
+        if (!fetch(&args, arg0, sizeof(args), sizeof(uint32_t))) return 0;
+        canvas_fill_rounded_rect(args.x, args.y, args.w, args.h, args.r);
+    }
+    else if (syscall_id == SYS_CANVAS_INIT) {
+        struct canvas_init_args args;
+        if (!fetch(&args, arg0, sizeof(args), sizeof(uint32_t))) return 0;
+        canvas_init(args.w, args.h);
+    }
 
     return 0;
 }

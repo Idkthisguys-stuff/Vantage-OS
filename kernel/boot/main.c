@@ -117,7 +117,7 @@ void main(uintptr_t dtb) {
     if (read_desktop_bin(DESKTOP_BIN_PATH, desktop_raw, sizeof(desktop_raw), &bin_len) != 0) {
         mm_halt("[ERR] Failed to read /ram/bin\n");
     }
-
+    
     uart_writeText("[DEBUG] Creating desktop process...\n");
     ProcessId app = process_create(desktop_raw, bin_len, TASK_CORE0);
     if (!app) {

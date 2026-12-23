@@ -33,10 +33,28 @@ static void hline(int x0, int x1, int y) {
     fill_rect(x0, y, x1 - x0 + 1, 1, canvasColor);
 }
 
+static int corner_inset(int rad, int edge) {
+    int dy = rad - 1 - edge;
+    int inset = 0;
+    int limit = (rad - 1) * (rad - 1);
+
+    if (rad <= 1 || edge < 0 || edge >= rad) {
+        return 0;
+    }
+    while (inset < rad) {
+        int dx = rad - 1 - inset;
+        if (dx * dx + dy * dy <= limit) {
+            break;
+        }
+        inset++;
+    }
+    return inset;
+}
+
 void canvas_init(uint32_t width, uint32_t height) {
     canvasWidth = width;
     canvasHeight = height;
-    fb_init(800, 480);
+    fb_init(480, 800);
 
     uart_writeText("[OK] Vantage graphics driver...\n");
 }
@@ -73,14 +91,14 @@ void canvas_line(int x0, int y0, int x1, int y1) {
     }
 }
 
-void canvas_rect(int x, int y, int w, int h) {
+static void rect_tl(int x, int y, int w, int h) {
     canvas_line(x, y, x + w - 1, y);
     canvas_line(x, y + h - 1, x + w - 1, y + h - 1);
     canvas_line(x, y, x, y + h - 1);
     canvas_line(x + w - 1, y, x + w - 1, y + h - 1);
 }
 
-void canvas_fill_rect(int x, int y, int w, int h) {
+static void fill_rect_tl(int x, int y, int w, int h) {
     int x1 = x + w;
     int y1 = y + h;
 
@@ -187,10 +205,15 @@ uint32_t canvas_text_row(const TextRow* row) {
 uint32_t canvas_button(const CanvasButton* b) {
     uint32_t length = 0, y, x, i, old_color = canvasColor;
     uint32_t scale;
-    if (!b || !b->width || !b->height || b->x >= canvasWidth || b->y >= canvasHeight ||
-        b->width > canvasWidth - b->x || b->height > canvasHeight - b->y ||
-        b->radius > 16 || b->radius > b->width / 2 || b->radius > b->height / 2 ||
-        b->text_scale > 2) return 0;
+    uint32_t left, top;
+    if (!b || !b->width || !b->height || b->width > canvasWidth || b->height > canvasHeight || b->x < b->width / 2 || b->y < b->height / 2)
+        return 0;
+
+    left = b->x - b->width / 2;
+    top  = b->y - b->height / 2;
+
+    if (left > canvasWidth - b->width || top > canvasHeight - b->height || b->radius > 16 || b->radius > b->width / 2 || b->radius > b->height / 2 || b->text_scale > 2)
+        return 0;
     scale = b->text_scale ? b->text_scale : 1;
     while (length < sizeof(b->label) && b->label[length]) length++;
     if (length == sizeof(b->label) || length * TEXT_CELL_WIDTH * scale > b->width ||
@@ -223,4 +246,114 @@ uint32_t canvas_button(const CanvasButton* b) {
     }
     canvasColor = old_color;
     return 1;
+}
+
+static void fill_rounded_rect_tl(int x, int y, int w, int h, int rad) {
+    int i;
+
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+    if (rad < 0) {
+        rad = 0;
+    }
+    if (rad > w / 2) {
+        rad = w / 2;
+    }
+    if (rad > h / 2) {
+        rad = h / 2;
+    }
+
+    if (rad == 0) {
+        canvas_fill_rect(x, y, w, h);
+        return;
+    }
+
+    for (i = 0; i < rad; i++) {
+        int inset = corner_inset(rad, i);
+        int x0 = x + inset;
+        int x1 = x + w - 1 - inset;
+        hline(x0, x1, y + i);
+        hline(x0, x1, y + h - 1 - i);
+    }
+
+    if (h > 2 * rad) {
+        canvas_fill_rect(x, y + rad, w, h - 2 * rad);
+    }
+}
+
+static void rounded_rect_tl(int x, int y, int w, int h, int rad) {
+    int cx_left, cx_right, cy_top, cy_bot;
+    int px, py, err;
+
+    if (w <= 0 || h <= 0) {
+        return;
+    }
+    if (rad < 0) {
+        rad = 0;
+    }
+    if (rad > w / 2) {
+        rad = w / 2;
+    }
+    if (rad > h / 2) {
+        rad = h / 2;
+    }
+
+    if (rad == 0) {
+        canvas_rect(x, y, w, h);
+        return;
+    }
+
+    if (w > 2 * rad) {
+        hline(x + rad, x + w - 1 - rad, y);
+        hline(x + rad, x + w - 1 - rad, y + h - 1);
+    }
+    if (h > 2 * rad) {
+        canvas_line(x, y + rad, x, y + h - 1 - rad);
+        canvas_line(x + w - 1, y + rad, x + w - 1, y + h - 1 - rad);
+    }
+
+    cx_left = x + rad - 1;
+    cx_right = x + w - rad;
+    cy_top = y + rad - 1;
+    cy_bot = y + h - rad;
+
+    px = rad - 1;
+    py = 0;
+    err = 1 - px;
+
+    while (px >= py) {
+        plot(cx_left - px, cy_top - py);
+        plot(cx_left - py, cy_top - px);
+        plot(cx_right + px, cy_top - py);
+        plot(cx_right + py, cy_top - px);
+        plot(cx_left - px, cy_bot + py);
+        plot(cx_left - py, cy_bot + px);
+        plot(cx_right + px, cy_bot + py);
+        plot(cx_right + py, cy_bot + px);
+
+        py++;
+        if (err < 0) {
+            err += 2 * py + 1;
+        } else {
+            px--;
+            err += 2 * (py - px) + 1;
+        }
+    }
+}
+
+void canvas_rect(int cx, int cy, int w, int h) {
+    rect_tl(cx - w / 2, cy - h / 2, w, h);
+}
+
+void canvas_fill_rect(int cx, int cy, int w, int h) {
+    fill_rect_tl(cx - w / 2, cy - h / 2, w, h);
+}
+
+void canvas_rounded_rect(int cx, int cy, int w, int h, int rad) {
+    rounded_rect_tl(cx - w / 2, cy - h / 2, w, h, rad);
+}
+
+void canvas_fill_rounded_rect(int cx, int cy, int w, int h, int rad) {
+    fill_rounded_rect_tl(cx - w / 2, cy - h / 2, w, h, rad);
 }
